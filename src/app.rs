@@ -401,13 +401,13 @@ impl BarCrabApp {
                 }
             };
 
-        let copy_rect = if self.full_blit_remaining > 0 {
-            self.full_blit_remaining -= 1;
-            IntRect::new(0, 0, buf_w, buf_h)
-        } else {
-            blit_rect
-        };
-        self.renderer.blit_to_argb8888(canvas, copy_rect);
+        // `SlotPool::create_buffer` hands out whichever slot is free (and grows the pool while the
+        // compositor still holds earlier buffers), so a slot's old contents can be many frames
+        // stale. A partial "last two frames" blit therefore resurrects old pixels as ghost
+        // trails. Always copy the full canvas; it is cheap at notch sizes.
+        let _ = blit_rect;
+        self.full_blit_remaining = 0;
+        self.renderer.blit_to_argb8888(canvas, IntRect::new(0, 0, buf_w, buf_h));
 
         // Update dynamic input region matching the current animated notch silhouette
         self.update_input_region();

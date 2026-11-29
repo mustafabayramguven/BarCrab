@@ -69,9 +69,10 @@ impl Renderer {
         let bh = self.pixmap.height() as i32;
         let scale_f = scale as f32;
 
-        if let Some(prev) = self.last_painted_rect {
-            clear_pixmap_rect(&mut self.pixmap, prev);
-        }
+        // Clear the whole canvas every frame. It is only a few hundred KB, and a partial clear
+        // lets any pixel painted outside the tracked bounds (e.g. hub content while the shell
+        // collapses) survive as a ghost trail.
+        self.pixmap.data_mut().fill(0);
 
         let geom = state.current_geometry();
         let current_rect = geom.logical_paint_bounds().scale(scale).clamp(bw, bh);
@@ -122,6 +123,10 @@ impl Renderer {
         if osd_alpha > 0.015 {
             self.render_osd(state, &geom, osd_alpha, scale_f, clip_mask.as_ref());
         }
+
+        // Enforce the damage invariant: nothing may remain outside `current_rect`, otherwise the
+        // compositor never receives damage for it and keeps stale pixels on screen.
+        clear_outside_rect(&mut self.pixmap, current_rect);
 
         let damage_rect = if resized {
             IntRect::new(0, 0, bw, bh)
@@ -2565,7 +2570,28 @@ fn resolve_shell_glow(state: &NotchState) -> Option<(Color, f32)> {
     None
 }
 
+/// Zero out every pixel of `pixmap` that lies outside `rect`.
+fn clear_outside_rect(pixmap: &mut Pixmap, rect: IntRect) {
+    let bw = pixmap.width() as i32;
+    let bh = pixmap.height() as i32;
+    let r = rect.clamp(bw, bh);
+    let stride = (bw as usize) * 4;
+    let data = pixmap.data_mut();
+    if r.is_empty() {
+        data.fill(0);
+        return;
+    }
+    data[..(r.y as usize) * stride].fill(0);
+    data[((r.y + r.height) as usize) * stride..].fill(0);
+    for y in r.y..(r.y + r.height) {
+        let row = (y as usize) * stride;
+        data[row..row + (r.x as usize) * 4].fill(0);
+        data[row + ((r.x + r.width) as usize) * 4..row + stride].fill(0);
+    }
+}
+
 /// Zero out only the pixels inside `rect` in `pixmap`.
+#[allow(dead_code)]
 fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: IntRect) {
     let bw = pixmap.width() as i32;
     let bh = pixmap.height() as i32;
