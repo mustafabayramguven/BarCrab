@@ -1,0 +1,101 @@
+# BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
+# Edit and save this file at any time for live hot-reload with spring transitions.
+
+[appearance]
+# Deep obsidian translucent surface (#RRGGBBAA or #RRGGBB)
+background = "#0C0E14EC"
+# Slightly lifted bottom gradient tint for subtle depth
+background_bottom = "#131620EA"
+# Crisp 1px inner rim highlight
+border = "#FFFFFF20"
+# Subtle card/pill fill inside the expanded hub
+surface_elevated = "#FFFFFF0F"
+# Primary accent color (active workspace, sliders, equalizer)
+accent = "#7AA2F7FF"
+# Secondary accent color (media / highlights)
+accent_secondary = "#9ECE6AFF"
+# Typography colors
+text_primary = "#F2F4F8FF"
+text_secondary = "#9AA4B8FF"
+# Font family (supports Nerd Fonts & emoji fallback via cosmic-text)
+font_family = "sans-serif"
+font_size = 13.0
+# Organic bottom corner radius & concave top Bézier wing fillet size (logical px)
+corner_radius = 18.0
+wing_radius = 14.0
+
+[geometry]
+# Compact idle notch dimensions
+compact_width = 236
+compact_height = 32
+# Expanded Control Hub dimensions (height expands slightly if extra external monitors exist)
+expanded_width = 430
+expanded_height = 228
+# Interactive Notification morph dimensions
+notification_width = 368
+notification_height = 96
+# Transient OSD pill dimensions (volume / brightness / keyboard backlight)
+osd_width = 276
+osd_height = 46
+# Layer-shell exclusive zone (0 = float cleanly over windows without reflowing tiles)
+exclusive_zone = 0
+# Wayland layer: "top" or "overlay"
+layer = "top"
+# Optional target monitor connector name (e.g. "DP-1", "eDP-1"); empty = compositor default
+output = ""
+# Open Expanded Hub on hover after a short dwell delay (click always toggles immediately)
+hover_opens_hub = true
+hover_open_delay_ms = 240
+# Grace delay before collapsing hub after pointer leaves
+hub_close_delay_ms = 340
+
+[animation]
+# Presets: "snappy", "smooth", "bouncy"
+preset = "snappy"
+# Optional manual overrides (uncomment to fine-tune spring feel)
+# stiffness = 420.0
+# damping = 34.0
+
+[notifications]
+enabled = true
+default_timeout_ms = 4500
+max_body_lines = 2
+dnd_on_startup = false
+urgency_low = "#6C7A96FF"
+urgency_normal = "#7AA2F7FF"
+urgency_critical = "#F7768EFF"
+
+[brightness]
+enable_internal = true
+# Optional override, e.g. "intel_backlight" or "amdgpu_bl1"
+internal_device = ""
+# External monitor brightness via ddcutil (fully async & debounced)
+enable_ddcutil = true
+ddcutil_debounce_ms = 150
+ddcutil_step = 5
+ddcutil_extra_args = ["--noverify", "--sleep-multiplier", "0.1"]
+# Default target for `barcrab ctl brightness auto` if focused output is unknown: "internal" or "external"
+auto_default = "internal"
+# Keyboard backlight (UPower D-Bus + /sys/class/leds/*kbd_backlight* fallback)
+enable_kbd_backlight = true
+# Optional override, e.g. "tpacpi::kbd_backlight"
+kbd_device = ""
+
+# Optional manual DDC/CI external display mapping (skips or supplements auto-detect):
+# [[brightness.external_displays]]
+# bus = 4
+# name = "Dell U2723QE"
+
+[modules]
+workspaces = true
+clock = true
+clock_format = "%H:%M"
+date_format = "%a, %b %d"
+media = true
+media_equalizer_animate = true
+audio = true
+audio_step = 5
+battery = true
+low_battery_threshold = 20
+telemetry = true
+osd_timeout_ms = 1800

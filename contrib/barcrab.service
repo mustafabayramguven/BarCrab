@@ -1,0 +1,17 @@
+[Unit]
+Description=BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
+Documentation=https://github.com/mustafabayramguven/BarCrab
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+# Adjust the path if installed via cargo (`%h/.cargo/bin/barcrab`) or `~/.local/bin/barcrab`.
+ExecStart=/usr/local/bin/barcrab
+Restart=on-failure
+RestartSec=1
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

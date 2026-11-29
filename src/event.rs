@@ -1,0 +1,154 @@
+//! Unified event types dispatched into BarCrab's single-threaded `calloop` event loop.
+
+use crate::config::Config;
+
+/// Workspace entry reported by the active compositor backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    /// Compositor-internal workspace identifier (used when focusing).
+    pub id: i64,
+    /// Display label (e.g., `"1"`, `"2"`, `"web"`).
+    pub label: String,
+    /// Output connector name (e.g., `"eDP-1"`, `"DP-1"`), if known.
+    pub output: Option<String>,
+    /// Whether this workspace is currently focused.
+    pub active: bool,
+    /// Whether the workspace contains at least one window.
+    pub occupied: bool,
+    /// Optional urgent flag.
+    pub urgent: bool,
+}
+
+/// Snapshot of active media player state from MPRIS2.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaState {
+    pub active: bool,
+    pub bus_name: String,
+    pub player_name: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    /// Current playback position in microseconds.
+    pub position_us: i64,
+    /// Total track length in microseconds (0 if unknown / live stream).
+    pub length_us: i64,
+}
+
+impl MediaState {
+    pub fn progress(&self) -> f32 {
+        if self.length_us <= 0 {
+            0.0
+        } else {
+            (self.position_us as f32 / self.length_us as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Notification urgency level per `org.freedesktop.Notifications` spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationUrgency {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    Critical = 2,
+}
+
+impl NotificationUrgency {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Low,
+            2 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Active desktop notification payload received via D-Bus.
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub urgency: NotificationUrgency,
+    /// Requested expiration timeout in milliseconds (`None` = use config default, `Some(0)` = never expire).
+    pub timeout_ms: Option<u64>,
+    /// Whether the notification advertised a `"default"` click action.
+    pub has_default_action: bool,
+}
+
+/// Discovered external DDC/CI display tracked by the async `ddcutil` worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalDisplayState {
+    pub bus: u8,
+    pub name: String,
+    pub brightness: u8,
+}
+
+/// Snapshot of system battery status (read lazily / via UPower D-Bus signals).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatteryState {
+    pub present: bool,
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// Lightweight CPU & memory telemetry sampled ONLY while the Expanded Hub is visible.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub cpu_percent: f32,
+    pub ram_used_gib: f32,
+    pub ram_total_gib: f32,
+}
+
+/// Events routed to the `calloop` main loop from background workers and IPC.
+#[derive(Debug)]
+pub enum AppEvent {
+    /// Live hot-reloaded configuration from `~/.config/barcrab/config.toml`.
+    ConfigReloaded(Box<Config>),
+
+    /// Compositor workspace list updated.
+    WorkspacesUpdated(Vec<WorkspaceInfo>),
+    /// Active focused window title changed.
+    ActiveWindowChanged(String),
+    /// Currently focused output/monitor connector name changed (e.g., `"eDP-1"`, `"DP-1"`).
+    FocusedOutputChanged(String),
+
+    /// Audio sink volume/mute state updated via `pactl subscribe`.
+    AudioChanged {
+        volume: u8,
+        muted: bool,
+        available: bool,
+        show_osd: bool,
+    },
+
+    /// MPRIS2 player metadata or playback state updated.
+    MediaChanged(MediaState),
+
+    /// Incoming D-Bus desktop notification.
+    NotificationReceived(NotificationItem),
+    /// D-Bus `CloseNotification(id)` invoked by sender.
+    NotificationClosedByClient(u32),
+
+    /// Internal laptop backlight discovered or updated via sysfs `inotify`.
+    InternalBrightnessChanged {
+        device: String,
+        percent: u8,
+        raw: u32,
+        max: u32,
+        show_osd: bool,
+    },
+
+    /// External DDC/CI monitors discovered asynchronously by `ddcutil` worker.
+    ExternalDisplaysDiscovered(Vec<ExternalDisplayState>),
+
+    /// Keyboard backlight discovered or updated via UPower D-Bus or sysfs `inotify`.
+    KbdBacklightChanged {
+        level: u32,
+        max: u32,
+        show_osd: bool,
+    },
+
+    /// Battery status updated via UPower D-Bus / startup sysfs scan.
+    BatteryChanged(BatteryState),
+}

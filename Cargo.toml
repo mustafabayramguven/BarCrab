@@ -1,0 +1,45 @@
+[package]
+name = "barcrab"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar"
+license = "MIT"
+repository = "https://github.com/mustafabayramguven/BarCrab"
+keywords = ["wayland", "status-bar", "notch", "niri", "hyprland"]
+categories = ["gui", "os::linux-apis"]
+
+[dependencies]
+# Wayland client & wlr-layer-shell (matching calloop 0.14)
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-client = "0.31"
+calloop = "0.14"
+
+# Pure-CPU 2D & text rendering (zero GPU context overhead)
+tiny-skia = "0.12"
+cosmic-text = "0.19"
+
+# Lightweight async D-Bus (zruntime/async-io, no tokio)
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
+async-channel = "2"
+async-executor = "1"
+async-io = "2"
+futures-lite = "2"
+
+# Config, serialization & reactive file watching (Linux inotify)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+notify = { version = "8", default-features = false }
+
+# Lightweight wall-clock strftime formatting & logging
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

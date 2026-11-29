@@ -1,0 +1,739 @@
+//! Crisp anti-aliased vector icons, pills, sliders, equalizer bars, and segmented level blocks.
+
+#![allow(clippy::too_many_arguments)]
+
+use tiny_skia::{
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
+    PixmapMut, Point, SpreadMode, Stroke, Transform,
+};
+
+use crate::config::with_alpha;
+use crate::render::notch::build_rounded_rect;
+
+/// Fill a rounded rectangle with optional clip mask.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if color.alpha() <= 0.002 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect(x, y, w, h, radius) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Stroke a rounded rectangle border.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_rounded_rect(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    stroke_width: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if color.alpha() <= 0.002 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect(x, y, w, h, radius) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        let stroke = Stroke {
+            width: stroke_width,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Fill a circle centered at `(cx, cy)`.
+pub fn fill_circle(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if color.alpha() <= 0.002 || radius <= 0.0 {
+        return;
+    }
+    if let Some(path) = PathBuilder::from_circle(cx, cy, radius) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Draw a sleek spring-animated horizontal slider track, gradient fill, and hover thumb.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_slider(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    cy: f32,
+    w: f32,
+    track_h: f32,
+    value: f32,
+    accent: Color,
+    track_bg: Color,
+    highlighted: bool,
+    opacity: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let val = value.clamp(0.0, 1.0);
+    let y = cy - track_h * 0.5;
+    let r = track_h * 0.5;
+
+    // Background track
+    fill_rounded_rect(
+        pixmap,
+        x,
+        y,
+        w,
+        track_h,
+        r,
+        with_alpha(track_bg, opacity),
+        scale,
+        clip,
+    );
+
+    // Filled progress bar with subtle horizontal sheen
+    let fill_w = (w * val).max(if val > 0.005 { track_h } else { 0.0 });
+    if fill_w > 0.5 {
+        if let Some(path) = build_rounded_rect(x, y, fill_w, track_h, r) {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            let end_col = lighten(accent, 0.16);
+            if let Some(grad) = LinearGradient::new(
+                Point::from_xy(x, cy),
+                Point::from_xy(x + fill_w.max(1.0), cy),
+                vec![
+                    GradientStop::new(0.0, with_alpha(accent, opacity * 0.92)),
+                    GradientStop::new(1.0, with_alpha(end_col, opacity)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                paint.shader = grad;
+            } else {
+                paint.set_color(with_alpha(accent, opacity));
+            }
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_scale(scale, scale),
+                clip,
+            );
+        }
+    }
+
+    // Subtle tactile thumb knob (expands gently when hovered/dragged)
+    let thumb_r = if highlighted {
+        track_h * 0.95
+    } else {
+        track_h * 0.72
+    };
+    let thumb_x = (x + w * val).clamp(x + thumb_r, x + w - thumb_r);
+    if highlighted {
+        fill_circle(
+            pixmap,
+            thumb_x,
+            cy,
+            thumb_r + 2.5,
+            with_alpha(accent, 0.25 * opacity),
+            scale,
+            clip,
+        );
+    }
+    fill_circle(
+        pixmap,
+        thumb_x,
+        cy,
+        thumb_r,
+        with_alpha(Color::WHITE, 0.95 * opacity),
+        scale,
+        clip,
+    );
+}
+
+/// Draw discrete illuminated blocks for keyboard backlight levels (e.g., `1..=max` + off state).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_discrete_blocks(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    cy: f32,
+    w: f32,
+    block_h: f32,
+    level: u32,
+    max: u32,
+    accent: Color,
+    inactive_bg: Color,
+    hovered_level: Option<u32>,
+    opacity: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let count = max.clamp(1, 10);
+    let gap = 5.0;
+    let total_gaps = gap * (count.saturating_sub(1) as f32);
+    let seg_w = ((w - total_gaps) / count as f32).max(6.0);
+    let y = cy - block_h * 0.5;
+    let r = (block_h * 0.45).min(4.0);
+
+    for i in 1..=count {
+        let sx = x + (i - 1) as f32 * (seg_w + gap);
+        let active = i <= level;
+        let is_hov = hovered_level == Some(i);
+        let col = if active {
+            with_alpha(
+                if is_hov {
+                    lighten(accent, 0.14)
+                } else {
+                    accent
+                },
+                opacity,
+            )
+        } else if is_hov {
+            with_alpha(Color::WHITE, 0.22 * opacity)
+        } else {
+            with_alpha(inactive_bg, opacity)
+        };
+        fill_rounded_rect(pixmap, sx, y, seg_w, block_h, r, col, scale, clip);
+    }
+}
+
+/// Draw 3 mini animated equalizer bars smoothly dancing according to `phase`.
+pub fn draw_equalizer(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    cy: f32,
+    phase: f32,
+    playing: bool,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let bar_w = 2.4;
+    let gap = 2.2;
+    let max_h = 11.0;
+    let min_h = 3.2;
+    let offsets = [0.0_f32, 2.1, 4.0];
+
+    for (i, &off) in offsets.iter().enumerate() {
+        let h = if playing {
+            let wave = ((phase + off).sin() * 0.5 + 0.5).powf(0.85);
+            min_h + wave * (max_h - min_h)
+        } else {
+            min_h + if i == 1 { 2.5 } else { 0.8 }
+        };
+        let bx = x + i as f32 * (bar_w + gap);
+        let by = cy - h * 0.5;
+        fill_rounded_rect(pixmap, bx, by, bar_w, h, 1.2, color, scale, clip);
+    }
+}
+
+/// Speaker / Muted icon centered at `(cx, cy)`.
+pub fn draw_icon_speaker(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    muted: bool,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.5;
+    let tx = Transform::from_scale(scale, scale);
+
+    // Speaker body + cone
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - s * 0.85, cy - s * 0.35);
+    pb.line_to(cx - s * 0.42, cy - s * 0.35);
+    pb.line_to(cx + s * 0.05, cy - s * 0.78);
+    pb.line_to(cx + s * 0.05, cy + s * 0.78);
+    pb.line_to(cx - s * 0.42, cy + s * 0.35);
+    pb.line_to(cx - s * 0.85, cy + s * 0.35);
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, tx, clip);
+    }
+
+    let mut stroke_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    stroke_paint.set_color(color);
+    let stroke = Stroke {
+        width: 1.5,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    if muted {
+        // Crisp X slash
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + s * 0.28, cy - s * 0.35);
+        pb.line_to(cx + s * 0.85, cy + s * 0.35);
+        pb.move_to(cx + s * 0.85, cy - s * 0.35);
+        pb.line_to(cx + s * 0.28, cy + s * 0.35);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &stroke_paint, &stroke, tx, clip);
+        }
+    } else {
+        // Dual sound arcs
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + s * 0.32, cy - s * 0.36);
+        pb.quad_to(cx + s * 0.56, cy, cx + s * 0.32, cy + s * 0.36);
+        pb.move_to(cx + s * 0.58, cy - s * 0.62);
+        pb.quad_to(cx + s * 0.94, cy, cx + s * 0.58, cy + s * 0.62);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &stroke_paint, &stroke, tx, clip);
+        }
+    }
+}
+
+/// Sun icon for internal laptop display brightness.
+pub fn draw_icon_sun(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.5;
+    fill_circle(pixmap, cx, cy, s * 0.44, color, scale, clip);
+
+    let mut pb = PathBuilder::new();
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin, cos) = angle.sin_cos();
+        pb.move_to(cx + cos * s * 0.68, cy + sin * s * 0.68);
+        pb.line_to(cx + cos * s * 0.95, cy + sin * s * 0.95);
+    }
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        let stroke = Stroke {
+            width: 1.4,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// External monitor icon for DDC/CI display brightness.
+pub fn draw_icon_monitor(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let w = size * 0.94;
+    let h = size * 0.64;
+    stroke_rounded_rect(
+        pixmap,
+        cx - w * 0.5,
+        cy - size * 0.44,
+        w,
+        h,
+        2.0,
+        1.4,
+        color,
+        scale,
+        clip,
+    );
+
+    let mut pb = PathBuilder::new();
+    let base_y = cy + size * 0.40;
+    pb.move_to(cx, cy + size * 0.20);
+    pb.line_to(cx, base_y);
+    pb.move_to(cx - size * 0.28, base_y);
+    pb.line_to(cx + size * 0.28, base_y);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        let stroke = Stroke {
+            width: 1.4,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Keyboard backlight icon (sleek keycap bar + upward glow rays).
+pub fn draw_icon_kbd_light(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        cx - s * 0.78,
+        cy + s * 0.16,
+        s * 1.56,
+        s * 0.42,
+        1.4,
+        color,
+        scale,
+        clip,
+    );
+
+    let mut pb = PathBuilder::new();
+    // Center ray
+    pb.move_to(cx, cy - s * 0.15);
+    pb.line_to(cx, cy - s * 0.72);
+    // Left angled ray
+    pb.move_to(cx - s * 0.42, cy - s * 0.08);
+    pb.line_to(cx - s * 0.72, cy - s * 0.52);
+    // Right angled ray
+    pb.move_to(cx + s * 0.42, cy - s * 0.08);
+    pb.line_to(cx + s * 0.72, cy - s * 0.52);
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        let stroke = Stroke {
+            width: 1.4,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Crescent moon icon for Do Not Disturb.
+pub fn draw_icon_moon(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let r = size * 0.42;
+    let mut pb = PathBuilder::new();
+    // Smooth crescent using two cubic arcs
+    pb.move_to(cx + r * 0.25, cy - r * 0.92);
+    pb.cubic_to(
+        cx - r * 0.88,
+        cy - r * 0.82,
+        cx - r * 0.88,
+        cy + r * 0.82,
+        cx + r * 0.35,
+        cy + r * 0.88,
+    );
+    pb.cubic_to(
+        cx - r * 0.22,
+        cy + r * 0.48,
+        cx - r * 0.22,
+        cy - r * 0.48,
+        cx + r * 0.25,
+        cy - r * 0.92,
+    );
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+/// Battery icon with proportional inner fill.
+pub fn draw_icon_battery(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    percent: u8,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let bw = size * 1.15;
+    let bh = size * 0.64;
+    let bx = cx - bw * 0.5 - 1.0;
+    let by = cy - bh * 0.5;
+    stroke_rounded_rect(pixmap, bx, by, bw, bh, 2.0, 1.2, color, scale, clip);
+    // Terminal nub
+    fill_rounded_rect(
+        pixmap,
+        bx + bw + 1.2,
+        cy - bh * 0.22,
+        1.8,
+        bh * 0.44,
+        0.9,
+        color,
+        scale,
+        clip,
+    );
+    // Charge fill
+    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+    let inner_w = ((bw - 4.0) * frac).max(if percent > 0 { 1.5 } else { 0.0 });
+    fill_rounded_rect(
+        pixmap,
+        bx + 2.0,
+        by + 2.0,
+        inner_w,
+        bh - 4.0,
+        1.0,
+        color,
+        scale,
+        clip,
+    );
+}
+
+/// Media playback icons: previous, play/pause, next.
+pub fn draw_icon_media_prev(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.45;
+    fill_rounded_rect(
+        pixmap,
+        cx - s,
+        cy - s * 0.85,
+        2.0,
+        s * 1.7,
+        1.0,
+        color,
+        scale,
+        clip,
+    );
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - s + 2.5, cy);
+    pb.line_to(cx + s, cy - s * 0.85);
+    pb.line_to(cx + s, cy + s * 0.85);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+pub fn draw_icon_media_next(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.45;
+    fill_rounded_rect(
+        pixmap,
+        cx + s - 2.0,
+        cy - s * 0.85,
+        2.0,
+        s * 1.7,
+        1.0,
+        color,
+        scale,
+        clip,
+    );
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + s - 2.5, cy);
+    pb.line_to(cx - s, cy - s * 0.85);
+    pb.line_to(cx - s, cy + s * 0.85);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::from_scale(scale, scale),
+            clip,
+        );
+    }
+}
+
+pub fn draw_icon_media_play_pause(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    playing: bool,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let s = size * 0.46;
+    if playing {
+        fill_rounded_rect(
+            pixmap,
+            cx - s * 0.72,
+            cy - s * 0.85,
+            s * 0.5,
+            s * 1.7,
+            1.2,
+            color,
+            scale,
+            clip,
+        );
+        fill_rounded_rect(
+            pixmap,
+            cx + s * 0.22,
+            cy - s * 0.85,
+            s * 0.5,
+            s * 1.7,
+            1.2,
+            color,
+            scale,
+            clip,
+        );
+    } else {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - s * 0.55, cy - s * 0.9);
+        pb.line_to(cx + s * 0.9, cy);
+        pb.line_to(cx - s * 0.55, cy + s * 0.9);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            paint.set_color(color);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_scale(scale, scale),
+                clip,
+            );
+        }
+    }
+}
+
+/// Subtle lightened tint for gradient highlights.
+#[inline]
+pub fn lighten(c: Color, amount: f32) -> Color {
+    let r = (c.red() + (1.0 - c.red()) * amount).clamp(0.0, 1.0);
+    let g = (c.green() + (1.0 - c.green()) * amount).clamp(0.0, 1.0);
+    let b = (c.blue() + (1.0 - c.blue()) * amount).clamp(0.0, 1.0);
+    Color::from_rgba(r, g, b, c.alpha()).unwrap_or(c)
+}
