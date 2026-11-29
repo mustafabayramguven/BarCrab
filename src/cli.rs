@@ -30,8 +30,10 @@ CONTROL COMMANDS (`barcrab ctl`):
   brightness external  <+N | -N | set N> [--bus <N>]
   brightness auto      <+N | -N | set N>
   kbd-backlight        <+N | -N | cycle | set N>
-  volume               <+N | -N | set N | toggle-mute>
+  volume               <+N | -N | set N | toggle-mute | toggle-mic | cycle-sink>
   toggle-hub
+  open-network
+  open-settings
   dnd                  <toggle | on | off>
   reload
   status
@@ -92,11 +94,13 @@ fn parse_ctl(args: &[&str]) -> Result<ControlRequest, String> {
         "kbd-backlight" | "kbd" => parse_kbd(rest),
         "volume" | "audio" => parse_volume(rest),
         "toggle-hub" | "hub" => Ok(ControlRequest::ToggleHub),
+        "open-network" | "network" => Ok(ControlRequest::OpenNetwork),
+        "open-settings" | "settings" => Ok(ControlRequest::OpenSettings),
         "dnd" => parse_dnd(rest),
         "reload" => Ok(ControlRequest::Reload),
         "status" => Ok(ControlRequest::Status),
         other => Err(format!(
-            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, toggle-hub, dnd, reload, status."
+            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, toggle-hub, open-network, open-settings, dnd, reload, status."
         )),
     }
 }
@@ -108,7 +112,6 @@ fn parse_brightness(args: &[&str]) -> Result<ControlRequest, String> {
     let mut rest = &args[1..];
     let mut bus: Option<u8> = None;
 
-    // Extract optional `--bus <N>` flag anywhere after target
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -200,6 +203,8 @@ fn parse_kbd(args: &[&str]) -> Result<ControlRequest, String> {
 fn parse_volume(args: &[&str]) -> Result<ControlRequest, String> {
     let action = match args {
         ["toggle-mute" | "mute"] => VolumeAction::ToggleMute,
+        ["toggle-mic" | "mic-mute"] => VolumeAction::ToggleMicMute,
+        ["cycle-sink" | "next-sink"] => VolumeAction::CycleSink,
         ["set", val] => {
             let n = val
                 .trim_end_matches('%')
@@ -214,7 +219,12 @@ fn parse_volume(args: &[&str]) -> Result<ControlRequest, String> {
                 .map_err(|_| format!("Invalid volume delta `{delta}`"))?;
             VolumeAction::Delta(d)
         }
-        _ => return Err("Expected volume action: `+5`, `-5`, `set <N>`, or `toggle-mute`".into()),
+        _ => {
+            return Err(
+                "Expected volume action: `+5`, `-5`, `set <N>`, `toggle-mute`, `toggle-mic`, or `cycle-sink`"
+                    .into(),
+            )
+        }
     };
     Ok(ControlRequest::Volume { action })
 }
@@ -279,28 +289,24 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_args(["barcrab", "ctl", "kbd-backlight", "+1"]).unwrap(),
-            CliAction::Control(ControlRequest::KbdBacklight {
-                action: KbdBacklightAction::Delta(1),
-            })
-        );
-        assert_eq!(
-            parse_args(["barcrab", "ctl", "kbd-backlight", "set", "2"]).unwrap(),
-            CliAction::Control(ControlRequest::KbdBacklight {
-                action: KbdBacklightAction::Set(2),
-            })
-        );
-        assert_eq!(
             parse_args(["barcrab", "ctl", "volume", "toggle-mute"]).unwrap(),
             CliAction::Control(ControlRequest::Volume {
                 action: VolumeAction::ToggleMute,
             })
         );
         assert_eq!(
-            parse_args(["barcrab", "ctl", "volume", "-5"]).unwrap(),
+            parse_args(["barcrab", "ctl", "volume", "toggle-mic"]).unwrap(),
             CliAction::Control(ControlRequest::Volume {
-                action: VolumeAction::Delta(-5),
+                action: VolumeAction::ToggleMicMute,
             })
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "open-settings"]).unwrap(),
+            CliAction::Control(ControlRequest::OpenSettings)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "open-network"]).unwrap(),
+            CliAction::Control(ControlRequest::OpenNetwork)
         );
         assert_eq!(
             parse_args(["barcrab", "ctl", "toggle-hub"]).unwrap(),

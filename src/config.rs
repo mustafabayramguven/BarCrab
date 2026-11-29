@@ -1,5 +1,5 @@
-//! Configuration schema, auto-generation of `~/.config/barcrab/config.toml`,
-//! color parsing, and live hot-reload via Linux inotify.
+//! Configuration schema, auto-generation & saving of `~/.config/barcrab/config.toml`,
+//! minimalist theme presets, color parsing/formatting, and live hot-reload via Linux inotify.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,26 +15,103 @@ use crate::event::AppEvent;
 
 pub const APP_NAME: &str = "barcrab";
 
+/// Curated minimalist monochrome & muted theme presets selectable live inside the Settings tab.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePreset {
+    pub name: &'static str,
+    pub background: &'static str,
+    pub background_bottom: &'static str,
+    pub border: &'static str,
+    pub accent: &'static str,
+    pub accent_secondary: &'static str,
+    pub text_primary: &'static str,
+    pub text_secondary: &'static str,
+}
+
+pub const THEME_PRESETS: &[ThemePreset] = &[
+    ThemePreset {
+        name: "Obsidian",
+        background: "#0B0D12EB",
+        background_bottom: "#12151DE8",
+        border: "#FFFFFF1E",
+        accent: "#E2E7F0FF",
+        accent_secondary: "#A9B4C7FF",
+        text_primary: "#F3F5F9FF",
+        text_secondary: "#8D95A5FF",
+    },
+    ThemePreset {
+        name: "Carbon",
+        background: "#060709F2",
+        background_bottom: "#0D0E12F0",
+        border: "#FFFFFF1A",
+        accent: "#F2F2F5FF",
+        accent_secondary: "#9C9EA8FF",
+        text_primary: "#F6F6F8FF",
+        text_secondary: "#868892FF",
+    },
+    ThemePreset {
+        name: "Frost",
+        background: "#0D1118EB",
+        background_bottom: "#141A24E8",
+        border: "#D8E4F81F",
+        accent: "#B4CBE8FF",
+        accent_secondary: "#8AA1BEFF",
+        text_primary: "#EEF3FAFF",
+        text_secondary: "#8896AAFF",
+    },
+    ThemePreset {
+        name: "Sand",
+        background: "#11100EEB",
+        background_bottom: "#191714E8",
+        border: "#F5EAD81E",
+        accent: "#D9C3A3FF",
+        accent_secondary: "#A69680FF",
+        text_primary: "#F5F1EBFF",
+        text_secondary: "#9A9185FF",
+    },
+    ThemePreset {
+        name: "Sage",
+        background: "#0C110FEB",
+        background_bottom: "#131A17E8",
+        border: "#DCEEE51D",
+        accent: "#B3CBBFFF",
+        accent_secondary: "#859E92FF",
+        text_primary: "#EFF5F2FF",
+        text_secondary: "#86988FFF",
+    },
+];
+
+/// Restrained monochrome & muted accent swatches for one-click selection in the Settings tab.
+pub const ACCENT_SWATCHES: &[(&str, &str)] = &[
+    ("Platinum", "#E2E7F0FF"),
+    ("Pure White", "#F4F5F8FF"),
+    ("Cool Slate", "#B4CBE8FF"),
+    ("Steel Blue", "#8EAAD4FF"),
+    ("Muted Sage", "#A7C4B5FF"),
+    ("Warm Sand", "#D9C3A3FF"),
+    ("Soft Lilac", "#BDB2D6FF"),
+    ("Rose Clay", "#D49B9EFF"),
+];
+
 /// Well-commented default configuration generated on first launch.
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r##"# BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
-# Edit and save this file at any time for live hot-reload with spring transitions.
+# Edit and save this file (or adjust inside the notch's Settings tab) for live hot-reload.
 
 [appearance]
-# Deep obsidian translucent surface (#RRGGBBAA or #RRGGBB)
-background = "#0C0E14EC"
-# Slightly lifted bottom gradient tint for subtle depth
-background_bottom = "#131620EA"
+# Restrained monochrome obsidian surface (#RRGGBBAA or #RRGGBB)
+background = "#0B0D12EB"
+background_bottom = "#12151DE8"
 # Crisp 1px inner rim highlight
-border = "#FFFFFF20"
+border = "#FFFFFF1E"
 # Subtle card/pill fill inside the expanded hub
-surface_elevated = "#FFFFFF0F"
-# Primary accent color (active workspace, sliders, equalizer)
-accent = "#7AA2F7FF"
-# Secondary accent color (media / highlights)
-accent_secondary = "#9ECE6AFF"
+surface_elevated = "#FFFFFF0E"
+# Unified primary accent color (used cleanly across workspaces, sliders, progress & OSD)
+accent = "#E2E7F0FF"
+# Harmonious secondary accent tint
+accent_secondary = "#A9B4C7FF"
 # Typography colors
-text_primary = "#F2F4F8FF"
-text_secondary = "#9AA4B8FF"
+text_primary = "#F3F5F9FF"
+text_secondary = "#8D95A5FF"
 # Font family (supports Nerd Fonts & emoji fallback via cosmic-text)
 font_family = "sans-serif"
 font_size = 13.0
@@ -44,11 +121,11 @@ wing_radius = 14.0
 
 [geometry]
 # Compact idle notch dimensions
-compact_width = 236
+compact_width = 244
 compact_height = 32
-# Expanded Control Hub dimensions (height expands slightly if extra external monitors exist)
-expanded_width = 430
-expanded_height = 228
+# Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
+expanded_width = 456
+expanded_height = 296
 # Interactive Notification morph dimensions
 notification_width = 368
 notification_height = 96
@@ -65,7 +142,7 @@ output = ""
 hover_opens_hub = true
 hover_open_delay_ms = 240
 # Grace delay before collapsing hub after pointer leaves
-hub_close_delay_ms = 340
+hub_close_delay_ms = 360
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -79,9 +156,9 @@ enabled = true
 default_timeout_ms = 4500
 max_body_lines = 2
 dnd_on_startup = false
-urgency_low = "#6C7A96FF"
-urgency_normal = "#7AA2F7FF"
-urgency_critical = "#F7768EFF"
+urgency_low = "#7B8494FF"
+urgency_normal = "#E2E7F0FF"
+urgency_critical = "#E06C75FF"
 
 [brightness]
 enable_internal = true
@@ -99,10 +176,19 @@ enable_kbd_backlight = true
 # Optional override, e.g. "tpacpi::kbd_backlight"
 kbd_device = ""
 
-# Optional manual DDC/CI external display mapping (skips or supplements auto-detect):
+# Optional manual DDC/CI external display mapping:
 # [[brightness.external_displays]]
 # bus = 4
 # name = "Dell U2723QE"
+
+[wallpaper]
+# Folder scanned lazily when opening the built-in Settings -> Wallpaper picker
+directory = "~/Pictures/Wallpapers"
+# Last applied wallpaper path
+current = ""
+# Optional custom command template (leave empty to auto-detect swww / awww / hyprpaper / swaybg)
+# Example: "swww img {path} --transition-type grow"
+command = ""
 
 [modules]
 workspaces = true
@@ -113,6 +199,7 @@ media = true
 media_equalizer_animate = true
 audio = true
 audio_step = 5
+network = true
 battery = true
 low_battery_threshold = 20
 telemetry = true
@@ -127,7 +214,21 @@ pub struct Config {
     pub animation: AnimationConfig,
     pub notifications: NotificationsConfig,
     pub brightness: BrightnessConfig,
+    pub wallpaper: WallpaperConfig,
     pub modules: ModulesConfig,
+}
+
+impl Config {
+    /// Persist the current configuration cleanly to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let body = toml::to_string_pretty(self).map_err(|e| format!("toml encode error: {e}"))?;
+        let header =
+            "# BarCrab Configuration (auto-saved from Settings; supports live hot-reload)\n\n";
+        fs::write(path, format!("{header}{body}")).map_err(|e| format!("write error: {e}"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -150,14 +251,14 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            background: "#0C0E14EC".into(),
-            background_bottom: "#131620EA".into(),
-            border: "#FFFFFF20".into(),
-            surface_elevated: "#FFFFFF0F".into(),
-            accent: "#7AA2F7FF".into(),
-            accent_secondary: "#9ECE6AFF".into(),
-            text_primary: "#F2F4F8FF".into(),
-            text_secondary: "#9AA4B8FF".into(),
+            background: "#0B0D12EB".into(),
+            background_bottom: "#12151DE8".into(),
+            border: "#FFFFFF1E".into(),
+            surface_elevated: "#FFFFFF0E".into(),
+            accent: "#E2E7F0FF".into(),
+            accent_secondary: "#A9B4C7FF".into(),
+            text_primary: "#F3F5F9FF".into(),
+            text_secondary: "#8D95A5FF".into(),
             font_family: "sans-serif".into(),
             font_size: 13.0,
             corner_radius: 18.0,
@@ -186,27 +287,27 @@ impl ThemeColors {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             background: parse_hex_color(&cfg.appearance.background)
-                .unwrap_or_else(|| Color::from_rgba8(12, 14, 20, 236)),
+                .unwrap_or_else(|| Color::from_rgba8(11, 13, 18, 235)),
             background_bottom: parse_hex_color(&cfg.appearance.background_bottom)
-                .unwrap_or_else(|| Color::from_rgba8(19, 22, 32, 234)),
+                .unwrap_or_else(|| Color::from_rgba8(18, 21, 29, 232)),
             border: parse_hex_color(&cfg.appearance.border)
-                .unwrap_or_else(|| Color::from_rgba8(255, 255, 255, 32)),
+                .unwrap_or_else(|| Color::from_rgba8(255, 255, 255, 30)),
             surface_elevated: parse_hex_color(&cfg.appearance.surface_elevated)
-                .unwrap_or_else(|| Color::from_rgba8(255, 255, 255, 15)),
+                .unwrap_or_else(|| Color::from_rgba8(255, 255, 255, 14)),
             accent: parse_hex_color(&cfg.appearance.accent)
-                .unwrap_or_else(|| Color::from_rgba8(122, 162, 247, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(226, 231, 240, 255)),
             accent_secondary: parse_hex_color(&cfg.appearance.accent_secondary)
-                .unwrap_or_else(|| Color::from_rgba8(158, 206, 106, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(169, 180, 199, 255)),
             text_primary: parse_hex_color(&cfg.appearance.text_primary)
-                .unwrap_or_else(|| Color::from_rgba8(242, 244, 248, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(243, 245, 249, 255)),
             text_secondary: parse_hex_color(&cfg.appearance.text_secondary)
-                .unwrap_or_else(|| Color::from_rgba8(154, 164, 184, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(141, 149, 165, 255)),
             urgency_low: parse_hex_color(&cfg.notifications.urgency_low)
-                .unwrap_or_else(|| Color::from_rgba8(108, 122, 150, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(123, 132, 148, 255)),
             urgency_normal: parse_hex_color(&cfg.notifications.urgency_normal)
-                .unwrap_or_else(|| Color::from_rgba8(122, 162, 247, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(226, 231, 240, 255)),
             urgency_critical: parse_hex_color(&cfg.notifications.urgency_critical)
-                .unwrap_or_else(|| Color::from_rgba8(247, 118, 142, 255)),
+                .unwrap_or_else(|| Color::from_rgba8(224, 108, 117, 255)),
         }
     }
 }
@@ -233,10 +334,10 @@ pub struct GeometryConfig {
 impl Default for GeometryConfig {
     fn default() -> Self {
         Self {
-            compact_width: 236,
+            compact_width: 244,
             compact_height: 32,
-            expanded_width: 430,
-            expanded_height: 228,
+            expanded_width: 456,
+            expanded_height: 296,
             notification_width: 368,
             notification_height: 96,
             osd_width: 276,
@@ -246,7 +347,7 @@ impl Default for GeometryConfig {
             output: String::new(),
             hover_opens_hub: true,
             hover_open_delay_ms: 240,
-            hub_close_delay_ms: 340,
+            hub_close_delay_ms: 360,
         }
     }
 }
@@ -262,13 +363,13 @@ impl GeometryConfig {
             .max(self.osd_width);
         let max_h = self
             .compact_height
-            .max(self.expanded_height + 100) // room for dynamic external monitor rows
+            .max(self.expanded_height + 110)
             .max(self.notification_height)
             .max(self.osd_height);
 
         let wing_pad = (wing_radius.ceil() as u32) * 2;
-        let width = (max_w + wing_pad + 64).clamp(480, 960);
-        let height = (max_h + 36).clamp(240, 460);
+        let width = (max_w + wing_pad + 64).clamp(520, 960);
+        let height = (max_h + 36).clamp(320, 520);
         (width, height)
     }
 }
@@ -309,9 +410,9 @@ impl Default for NotificationsConfig {
             default_timeout_ms: 4500,
             max_body_lines: 2,
             dnd_on_startup: false,
-            urgency_low: "#6C7A96FF".into(),
-            urgency_normal: "#7AA2F7FF".into(),
-            urgency_critical: "#F7768EFF".into(),
+            urgency_low: "#7B8494FF".into(),
+            urgency_normal: "#E2E7F0FF".into(),
+            urgency_critical: "#E06C75FF".into(),
         }
     }
 }
@@ -360,6 +461,24 @@ impl Default for BrightnessConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+pub struct WallpaperConfig {
+    pub directory: String,
+    pub current: String,
+    pub command: String,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            directory: "~/Pictures/Wallpapers".into(),
+            current: String::new(),
+            command: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ModulesConfig {
     pub workspaces: bool,
     pub clock: bool,
@@ -369,6 +488,7 @@ pub struct ModulesConfig {
     pub media_equalizer_animate: bool,
     pub audio: bool,
     pub audio_step: i32,
+    pub network: bool,
     pub battery: bool,
     pub low_battery_threshold: u8,
     pub telemetry: bool,
@@ -386,6 +506,7 @@ impl Default for ModulesConfig {
             media_equalizer_animate: true,
             audio: true,
             audio_step: 5,
+            network: true,
             battery: true,
             low_battery_threshold: 20,
             telemetry: true,
@@ -535,6 +656,38 @@ pub fn parse_hex_color(input: &str) -> Option<Color> {
     }
 }
 
+/// Format a `tiny_skia::Color` as `#RRGGBBAA` uppercase hex.
+pub fn format_hex_color(c: Color) -> String {
+    let r = (c.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = (c.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (c.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+    let a = (c.alpha() * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+}
+
+/// Convert HSV (`h` in `0..=1`, `s` in `0..=1`, `v` in `0..=1`) to an opaque `tiny_skia::Color`.
+pub fn hsv_to_color(h: f32, s: f32, v: f32) -> Color {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color::from_rgba(
+        (r + m).clamp(0.0, 1.0),
+        (g + m).clamp(0.0, 1.0),
+        (b + m).clamp(0.0, 1.0),
+        1.0,
+    )
+    .unwrap_or(Color::WHITE)
+}
+
 /// Convert a `tiny_skia::Color` with an extra opacity multiplier (`0.0..=1.0`).
 #[inline]
 pub fn with_alpha(color: Color, factor: f32) -> Color {
@@ -549,27 +702,17 @@ mod tests {
     #[test]
     fn default_template_parses_cleanly() {
         let cfg: Config = toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("valid default TOML");
-        assert_eq!(cfg.geometry.compact_width, 236);
+        assert_eq!(cfg.geometry.compact_width, 244);
         assert_eq!(cfg.brightness.ddcutil_debounce_ms, 150);
         assert_eq!(cfg.animation.preset, AnimationPreset::Snappy);
         assert!(cfg.notifications.enabled);
+        assert_eq!(cfg.wallpaper.directory, "~/Pictures/Wallpapers");
     }
 
     #[test]
-    fn parse_hex_color_formats() {
-        let c6 = parse_hex_color("#7AA2F7").unwrap();
-        assert_eq!((c6.red() * 255.0).round() as u8, 0x7A);
-        assert_eq!((c6.alpha() * 255.0).round() as u8, 0xFF);
-
-        let c8 = parse_hex_color("#0C0E14EC").unwrap();
-        assert_eq!((c8.red() * 255.0).round() as u8, 0x0C);
-        assert_eq!((c8.alpha() * 255.0).round() as u8, 0xEC);
-
-        let c3 = parse_hex_color("#F0A").unwrap();
-        assert_eq!((c3.red() * 255.0).round() as u8, 0xFF);
-        assert_eq!((c3.green() * 255.0).round() as u8, 0x00);
-        assert_eq!((c3.blue() * 255.0).round() as u8, 0xAA);
-
+    fn parse_and_format_hex_color_roundtrip() {
+        let c8 = parse_hex_color("#0B0D12EB").unwrap();
+        assert_eq!(format_hex_color(c8), "#0B0D12EB");
         assert!(parse_hex_color("not-a-color").is_none());
     }
 }

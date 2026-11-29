@@ -14,16 +14,22 @@
 
 - **Compact Idle Notch:** Concave cubic Bézier upper wings fused to the top edge, workspace indicators, wall-clock aligned clock (wakes once per minute), and contextual status pills shown only when relevant (playing media equalizer, muted audio, low battery, DND).
 - **Interactive D-Bus Notification Daemon:** Built-in `org.freedesktop.Notifications` server over lightweight `zbus` (`async-io`, no `tokio`). Hover pauses auto-dismiss; left-click activates/dismisses; right-click dismisses immediately. Gracefully steps aside with a clear warning if another daemon (`mako`, `dunst`, `swaync`) already owns the name.
-- **Expanded Control Hub:** Hover (configurable dwell delay) or click to smoothly expand:
-  - **MPRIS2 Media Player:** Track title, artist, Prev / Play-Pause / Next buttons, and progress bar.
-  - **Audio Volume:** Interactive slider, mute button, and mouse wheel scroll anywhere on the notch (reactive `pactl subscribe`, zero polling).
-  - **Internal Display Brightness:** Auto-detected `/sys/class/backlight/*` with `inotify` watching and rootless `logind` (`org.freedesktop.login1.Session.SetBrightness`) + `brightnessctl` fallback.
-  - **External Monitor Brightness (`ddcutil`):** Dedicated single-threaded async worker with non-blocking startup discovery, per-bus `150 ms` debounce & value coalescing, optimistic spring UI updates, and zero overlapping I2C calls.
-  - **Keyboard Backlight:** Supports `org.freedesktop.UPower.KbdBacklight` signals + `/sys/class/leds/*kbd_backlight*` (`inotify` + `logind`/`brightnessctl`), rendering discrete illuminated blocks for multi-step hardware controllers (`0..=3`, etc.).
-  - **Quick Info Footer:** Full date, active window title, and lightweight `/proc` CPU/RAM telemetry sampled **only** while expanded.
+- **Expanded Control Hub (`Controls` | `Network` | `Settings` Tabs):** Hover (configurable dwell delay) or click to smoothly expand:
+  - **Controls Tab:**
+    - **MPRIS2 Media Player:** Track title, artist, Prev / Play-Pause / Next buttons, and progress bar.
+    - **Audio Control:** Interactive volume slider, mute toggle, **microphone mute** button, **output sink switcher** (Speakers ↔ Headphones), and mouse wheel scroll anywhere on the notch (reactive `pactl subscribe`, zero polling).
+    - **Internal Display Brightness:** Auto-detected `/sys/class/backlight/*` with `inotify` watching and rootless `logind` (`org.freedesktop.login1.Session.SetBrightness`) + `brightnessctl` fallback.
+    - **External Monitor Brightness (`ddcutil`):** Dedicated single-threaded async worker with non-blocking startup discovery, per-bus `150 ms` debounce & value coalescing, optimistic spring UI updates, and zero overlapping I2C calls.
+    - **Keyboard Backlight:** Supports `org.freedesktop.UPower.KbdBacklight` signals + `/sys/class/leds/*kbd_backlight*` (`inotify` + `logind`/`brightnessctl`), rendering discrete illuminated blocks for multi-step hardware controllers (`0..=3`, etc.).
+    - **Live Telemetry & Network Strip (sampled ONLY while Hub is open):** CPU `%`, RAM usage/total, live `↓/↑` network speed (`/proc/net/dev`), active network badge, battery %, active window, and full date.
+  - **Network Tab (On-Demand, Zero Idle Polling):**
+    - Active Wi-Fi/Ethernet interface, IPv4 address, live `↓/↑` throughput, **Wi-Fi** & **Bluetooth** radio toggles, **Rescan** button, and clickable Wi-Fi network list via `nmcli`.
+  - **Settings Tab (Built-in Live Appearance & Wallpaper Panel):**
+    - One-click minimalist theme presets (`Obsidian`, `Carbon`, `Frost`, `Sand`, `Sage`), curated restrained accent swatches, live **Tint (Hue)** slider, **Surface Opacity** slider, and **Motion** feel switcher (`Snappy`, `Smooth`, `Bouncy`) — auto-saved to `config.toml`.
+    - Direct **Wallpaper Picker** scanning `~/Pictures/Wallpapers` + native file chooser (`Browse`) and instant non-blocking apply via `swww`, `awww`, `hyprpaper`, `swaybg`, or custom command.
 - **Transient OSD Morphs:** Automatic smooth horizontal OSD pills for volume, internal display brightness, external DDC/CI displays, and keyboard backlight.
 - **Built-in Local Control IPC (`barcrab ctl`):** Bind compositor keys directly to `barcrab` via `$XDG_RUNTIME_DIR/barcrab.sock` with zero racy shell scripts.
-- **Live Hot-Reload:** Edit `~/.config/barcrab/config.toml` and watch colors, geometry, and spring physics morph live.
+- **Live Hot-Reload:** Edit `~/.config/barcrab/config.toml` (or adjust in the built-in Settings tab) and watch colors, geometry, and spring physics morph live.
 
 ## Module Architecture
 
@@ -31,18 +37,20 @@
 src/
 ├── main.rs                 # Entrypoint, CLI dispatch, logging
 ├── cli.rs                  # Zero-bloat CLI parser & `ctl` client
-├── config.rs               # TOML config schema, auto-generation, inotify hot-reload
+├── config.rs               # TOML config schema, presets, auto-generation, inotify hot-reload
 ├── event.rs                # Unified `AppEvent` enum for `calloop`
 ├── physics.rs              # Sub-stepped damped harmonic oscillator spring engine
-├── state.rs                # State machine, spring bank, adaptive hub layout & hit-testing
+├── state.rs                # State machine, 3-tab hub state, spring bank & hit-testing
 ├── app.rs                  # `calloop` + `smithay-client-toolkit` Wayland host
-├── telemetry.rs            # On-demand `/proc/stat`, `/proc/meminfo`, initial sysfs battery
-├── audio.rs                # Event-driven `pactl subscribe` monitor & coalescing controller
+├── telemetry.rs            # On-demand `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, battery
+├── audio.rs                # Event-driven `pactl subscribe` output/mic/sink controller
+├── network.rs              # On-demand `nmcli` / `bluetoothctl` / `rfkill` worker
+├── wallpaper.rs            # Lazy folder scan, native file picker, `swww`/`hyprpaper`/`swaybg`
 ├── ipc/                    # Non-blocking Unix socket server inside `calloop` + protocol
 ├── compositor/             # Auto-detecting `CompositorBackend` (Niri, Hyprland, generic)
 ├── brightness/             # Internal sysfs, async debounced `ddcutil`, keyboard backlight
 ├── dbus/                   # Single-thread `zbus`/`async-io` Notifications, MPRIS2, UPower, logind
-└── render/                 # Concave Bézier notch shell, `cosmic-text` rasterizer, vector widgets
+└── render/                 # Concave Bézier notch shell, `cosmic-text` rasterizer, monochrome widgets
 ```
 
 ## Installation
@@ -54,7 +62,7 @@ src/
 sudo pacman -S --needed pkgconf wayland libxkbcommon fontconfig
 
 # Optional runtime tools (gracefully degraded if absent)
-sudo pacman -S --needed ddcutil brightnessctl libpulse
+sudo pacman -S --needed ddcutil brightnessctl libpulse networkmanager bluez-utils swww
 ```
 
 ### Build from Source
@@ -105,13 +113,15 @@ If `ddcutil` is not installed or permissions are missing, BarCrab logs a single 
 spawn-at-startup "barcrab"
 
 binds {
-    // Toggle Expanded Control Hub
-    Mod+N { spawn "barcrab" "ctl" "toggle-hub"; }
+    // Toggle Expanded Control Hub / Open Settings / Open Network
+    Mod+N       { spawn "barcrab" "ctl" "toggle-hub"; }
+    Mod+Shift+N { spawn "barcrab" "ctl" "open-settings"; }
 
-    // Audio Volume & Mute
+    // Audio Volume, Mute, Mic Mute & Output Switcher
     XF86AudioRaiseVolume allow-when-locked=true { spawn "barcrab" "ctl" "volume" "+5"; }
     XF86AudioLowerVolume allow-when-locked=true { spawn "barcrab" "ctl" "volume" "-5"; }
     XF86AudioMute        allow-when-locked=true { spawn "barcrab" "ctl" "volume" "toggle-mute"; }
+    XF86AudioMicMute     allow-when-locked=true { spawn "barcrab" "ctl" "volume" "toggle-mic"; }
 
     // Auto-routed Display Brightness (controls internal or external monitor based on focused output)
     XF86MonBrightnessUp   allow-when-locked=true { spawn "barcrab" "ctl" "brightness" "auto" "+5"; }
@@ -133,13 +143,15 @@ binds {
 ```ini
 exec-once = barcrab
 
-# Toggle Expanded Control Hub
+# Toggle Expanded Control Hub / Open Settings
 bind = $mainMod, N, exec, barcrab ctl toggle-hub
+bind = $mainMod SHIFT, N, exec, barcrab ctl open-settings
 
-# Audio Volume & Mute
+# Audio Volume, Mute & Mic
 bindel = , XF86AudioRaiseVolume, exec, barcrab ctl volume +5
 bindel = , XF86AudioLowerVolume, exec, barcrab ctl volume -5
 bindl  = , XF86AudioMute,        exec, barcrab ctl volume toggle-mute
+bindl  = , XF86AudioMicMute,     exec, barcrab ctl volume toggle-mic
 
 # Auto-routed Display Brightness (routes to focused monitor)
 bindel = , XF86MonBrightnessUp,   exec, barcrab ctl brightness auto +5
@@ -162,8 +174,10 @@ barcrab ctl brightness internal +5 | -5 | set 70
 barcrab ctl brightness external +5 | -5 | set 70 [--bus <N>]
 barcrab ctl brightness auto     +5 | -5 | set 70
 barcrab ctl kbd-backlight       +1 | -1 | cycle | set <level>
-barcrab ctl volume              +5 | -5 | set 60 | toggle-mute
+barcrab ctl volume              +5 | -5 | set 60 | toggle-mute | toggle-mic | cycle-sink
 barcrab ctl toggle-hub
+barcrab ctl open-network
+barcrab ctl open-settings
 barcrab ctl dnd                 toggle | on | off
 barcrab ctl reload
 barcrab ctl status

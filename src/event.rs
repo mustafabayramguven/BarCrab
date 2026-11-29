@@ -1,5 +1,7 @@
 //! Unified event types dispatched into BarCrab's single-threaded `calloop` event loop.
 
+use std::path::PathBuf;
+
 use crate::config::Config;
 
 /// Workspace entry reported by the active compositor backend.
@@ -93,12 +95,39 @@ pub struct BatteryState {
     pub charging: bool,
 }
 
-/// Lightweight CPU & memory telemetry sampled ONLY while the Expanded Hub is visible.
+/// Lightweight CPU, RAM & network speed telemetry sampled ONLY while ExpandedHub is open.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TelemetrySnapshot {
     pub cpu_percent: f32,
     pub ram_used_gib: f32,
     pub ram_total_gib: f32,
+    pub ram_percent: f32,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+}
+
+/// Visible Wi-Fi access point entry reported by `nmcli`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8,
+    pub secured: bool,
+    pub in_use: bool,
+}
+
+/// On-demand network and Bluetooth connectivity snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkState {
+    pub nmcli_available: bool,
+    pub wifi_enabled: bool,
+    pub bluetooth_enabled: bool,
+    pub connected: bool,
+    pub is_wifi: bool,
+    pub active_name: String,
+    pub device: String,
+    pub ip_addr: String,
+    pub signal: u8,
+    pub wifi_networks: Vec<WifiNetwork>,
 }
 
 /// Events routed to the `calloop` main loop from background workers and IPC.
@@ -114,10 +143,12 @@ pub enum AppEvent {
     /// Currently focused output/monitor connector name changed (e.g., `"eDP-1"`, `"DP-1"`).
     FocusedOutputChanged(String),
 
-    /// Audio sink volume/mute state updated via `pactl subscribe`.
+    /// Audio sink & microphone state updated via `pactl subscribe`.
     AudioChanged {
         volume: u8,
         muted: bool,
+        mic_muted: bool,
+        sink_label: String,
         available: bool,
         show_osd: bool,
     },
@@ -151,4 +182,16 @@ pub enum AppEvent {
 
     /// Battery status updated via UPower D-Bus / startup sysfs scan.
     BatteryChanged(BatteryState),
+
+    /// On-demand Network & Bluetooth status updated.
+    NetworkUpdated(NetworkState),
+
+    /// Wallpaper folder scan finished.
+    WallpapersLoaded {
+        directory: String,
+        files: Vec<PathBuf>,
+    },
+
+    /// Wallpaper applied via swww/awww/hyprpaper/swaybg/custom command.
+    WallpaperApplied { path: String, status: String },
 }

@@ -1,22 +1,21 @@
 # BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
-# Edit and save this file at any time for live hot-reload with spring transitions.
+# Edit and save this file (or adjust inside the notch's Settings tab) for live hot-reload.
 
 [appearance]
-# Deep obsidian translucent surface (#RRGGBBAA or #RRGGBB)
-background = "#0C0E14EC"
-# Slightly lifted bottom gradient tint for subtle depth
-background_bottom = "#131620EA"
+# Restrained monochrome obsidian surface (#RRGGBBAA or #RRGGBB)
+background = "#0B0D12EB"
+background_bottom = "#12151DE8"
 # Crisp 1px inner rim highlight
-border = "#FFFFFF20"
+border = "#FFFFFF1E"
 # Subtle card/pill fill inside the expanded hub
-surface_elevated = "#FFFFFF0F"
-# Primary accent color (active workspace, sliders, equalizer)
-accent = "#7AA2F7FF"
-# Secondary accent color (media / highlights)
-accent_secondary = "#9ECE6AFF"
+surface_elevated = "#FFFFFF0E"
+# Unified primary accent color (used cleanly across workspaces, sliders, progress & OSD)
+accent = "#E2E7F0FF"
+# Harmonious secondary accent tint
+accent_secondary = "#A9B4C7FF"
 # Typography colors
-text_primary = "#F2F4F8FF"
-text_secondary = "#9AA4B8FF"
+text_primary = "#F3F5F9FF"
+text_secondary = "#8D95A5FF"
 # Font family (supports Nerd Fonts & emoji fallback via cosmic-text)
 font_family = "sans-serif"
 font_size = 13.0
@@ -26,11 +25,11 @@ wing_radius = 14.0
 
 [geometry]
 # Compact idle notch dimensions
-compact_width = 236
+compact_width = 244
 compact_height = 32
-# Expanded Control Hub dimensions (height expands slightly if extra external monitors exist)
-expanded_width = 430
-expanded_height = 228
+# Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
+expanded_width = 456
+expanded_height = 296
 # Interactive Notification morph dimensions
 notification_width = 368
 notification_height = 96
@@ -47,7 +46,7 @@ output = ""
 hover_opens_hub = true
 hover_open_delay_ms = 240
 # Grace delay before collapsing hub after pointer leaves
-hub_close_delay_ms = 340
+hub_close_delay_ms = 360
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -61,9 +60,9 @@ enabled = true
 default_timeout_ms = 4500
 max_body_lines = 2
 dnd_on_startup = false
-urgency_low = "#6C7A96FF"
-urgency_normal = "#7AA2F7FF"
-urgency_critical = "#F7768EFF"
+urgency_low = "#7B8494FF"
+urgency_normal = "#E2E7F0FF"
+urgency_critical = "#E06C75FF"
 
 [brightness]
 enable_internal = true
@@ -81,10 +80,19 @@ enable_kbd_backlight = true
 # Optional override, e.g. "tpacpi::kbd_backlight"
 kbd_device = ""
 
-# Optional manual DDC/CI external display mapping (skips or supplements auto-detect):
+# Optional manual DDC/CI external display mapping:
 # [[brightness.external_displays]]
 # bus = 4
 # name = "Dell U2723QE"
+
+[wallpaper]
+# Folder scanned lazily when opening the built-in Settings -> Wallpaper picker
+directory = "~/Pictures/Wallpapers"
+# Last applied wallpaper path
+current = ""
+# Optional custom command template (leave empty to auto-detect swww / awww / hyprpaper / swaybg)
+# Example: "swww img {path} --transition-type grow"
+command = ""
 
 [modules]
 workspaces = true
@@ -95,6 +103,7 @@ media = true
 media_equalizer_animate = true
 audio = true
 audio_step = 5
+network = true
 battery = true
 low_battery_threshold = 20
 telemetry = true

@@ -1,14 +1,19 @@
-//! Notch state machine, spring animation bank, hit-test registry, and slider drag state.
+//! Notch state machine, multi-tab Expanded Hub (`Controls` | `Network` | `Settings`),
+//! spring animation bank, hit-test registry, and slider drag state.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::config::{Config, ThemeColors};
+use crate::config::{
+    format_hex_color, hsv_to_color, parse_hex_color, AnimationPreset, Config, ThemeColors,
+    ACCENT_SWATCHES, THEME_PRESETS,
+};
 use crate::event::{
-    BatteryState, ExternalDisplayState, MediaState, NotificationItem, TelemetrySnapshot,
-    WorkspaceInfo,
+    BatteryState, ExternalDisplayState, MediaState, NetworkState, NotificationItem,
+    TelemetrySnapshot, WorkspaceInfo,
 };
 use crate::physics::{Spring, SpringParams};
 use crate::render::notch::NotchGeometry;
@@ -33,20 +38,48 @@ impl RectF {
     }
 }
 
+/// Active tab inside `NotchMode::ExpandedHub`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HubTab {
+    #[default]
+    Controls,
+    Network,
+    Settings,
+}
+
 /// Interactive controls exposed by the current notch layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HitAction {
     Workspace(i64),
+    SelectTab(HubTab),
     ToggleDnd,
     MediaPrev,
     MediaPlayPause,
     MediaNext,
     AudioMute,
+    AudioMicMute,
+    AudioCycleSink,
     AudioSlider { x: f32, w: f32 },
     InternalBrightnessSlider { x: f32, w: f32 },
     ExternalBrightnessSlider { bus: u8, x: f32, w: f32 },
     KbdBacklightLevel { level: u32 },
     KbdBacklightSlider { x: f32, w: f32 },
+    // Network tab actions
+    WifiToggle,
+    BluetoothToggle,
+    WifiRescan,
+    WifiConnect(usize),
+    // Settings tab actions (Theme, Accent color, Opacity, Animation, Wallpaper)
+    ApplyThemePreset(usize),
+    SelectAccentSwatch(usize),
+    AccentHueSlider { x: f32, w: f32 },
+    BgOpacitySlider { x: f32, w: f32 },
+    SetAnimPreset(AnimationPreset),
+    WallpaperPrev,
+    WallpaperNext,
+    WallpaperBrowse,
+    WallpaperSelect(usize),
+    // Notification
     NotificationPrimary,
 }
 
@@ -64,6 +97,8 @@ pub enum DragTarget {
     InternalBrightness { x: f32, w: f32 },
     ExternalBrightness { bus: u8, x: f32, w: f32 },
     KbdBacklight { x: f32, w: f32 },
+    AccentHue { x: f32, w: f32 },
+    BgOpacity { x: f32, w: f32 },
 }
 
 /// Transient OSD display payload.
@@ -250,6 +285,7 @@ pub struct NotchState {
     pub canvas_width: u32,
     pub canvas_height: u32,
     pub mode: NotchMode,
+    pub hub_tab: HubTab,
     pub springs: NotchSprings,
 
     // Pointer & interaction state
@@ -268,18 +304,29 @@ pub struct NotchState {
     pub clock_text: String,
     pub date_text: String,
 
-    // Media / Audio / Battery / Telemetry
+    // Media / Audio / Battery / Network / Telemetry
     pub media: MediaState,
     pub audio_available: bool,
     pub audio_volume: u8,
     pub audio_muted: bool,
+    pub audio_mic_muted: bool,
+    pub audio_sink_label: String,
     pub battery: BatteryState,
+    pub network: NetworkState,
     pub telemetry: TelemetrySnapshot,
 
     // Brightness & lighting
     pub internal_backlight: Option<InternalBacklightState>,
     pub external_displays: Vec<ExternalDisplayState>,
     pub kbd_backlight: Option<KbdBacklightState>,
+
+    // Settings tab live state (color tint, background opacity, wallpapers)
+    pub accent_hue: f32,
+    pub bg_opacity: f32,
+    pub wallpaper_dir: String,
+    pub wallpapers: Vec<PathBuf>,
+    pub wallpaper_page: usize,
+    pub wallpaper_status: String,
 
     // Notifications & Do Not Disturb
     pub dnd: bool,
@@ -304,6 +351,8 @@ impl NotchState {
             config.geometry.canvas_size(config.appearance.wing_radius);
         let springs = NotchSprings::new(&config);
         let dnd = config.notifications.dnd_on_startup;
+        let bg_opacity = colors.background.alpha().clamp(0.45, 1.0);
+        let wallpaper_dir = config.wallpaper.directory.clone();
 
         let mut state = Self {
             config,
@@ -311,12 +360,13 @@ impl NotchState {
             canvas_width,
             canvas_height,
             mode: NotchMode::Idle,
+            hub_tab: HubTab::Controls,
             springs,
             pointer_inside: false,
             pointer_pos: (0.0, 0.0),
             hovered_action: None,
             drag_target: None,
-            hit_regions: Vec::with_capacity(24),
+            hit_regions: Vec::with_capacity(48),
             workspaces: Vec::new(),
             active_window: String::new(),
             focused_output: String::new(),
@@ -326,11 +376,20 @@ impl NotchState {
             audio_available: false,
             audio_volume: 50,
             audio_muted: false,
+            audio_mic_muted: false,
+            audio_sink_label: "Speakers".into(),
             battery: BatteryState::default(),
+            network: NetworkState::default(),
             telemetry: TelemetrySnapshot::default(),
             internal_backlight: None,
             external_displays: Vec::new(),
             kbd_backlight: None,
+            accent_hue: 0.60,
+            bg_opacity,
+            wallpaper_dir,
+            wallpapers: Vec::new(),
+            wallpaper_page: 0,
+            wallpaper_status: String::new(),
             dnd,
             active_notification: None,
             notification_queue: VecDeque::new(),
@@ -356,10 +415,77 @@ impl NotchState {
     /// Apply a freshly hot-reloaded configuration with smooth spring transitions.
     pub fn apply_config(&mut self, cfg: Config) {
         self.colors = ThemeColors::from_config(&cfg);
+        self.bg_opacity = self.colors.background.alpha().clamp(0.45, 1.0);
         self.springs.apply_config_params(&cfg);
         self.config = cfg;
         self.refresh_clock();
         self.sync_spring_targets();
+    }
+
+    /// Apply one of the curated minimalist `THEME_PRESETS` live.
+    pub fn apply_theme_preset(&mut self, index: usize) {
+        let Some(p) = THEME_PRESETS.get(index) else {
+            return;
+        };
+        self.config.appearance.background = p.background.into();
+        self.config.appearance.background_bottom = p.background_bottom.into();
+        self.config.appearance.border = p.border.into();
+        self.config.appearance.accent = p.accent.into();
+        self.config.appearance.accent_secondary = p.accent_secondary.into();
+        self.config.appearance.text_primary = p.text_primary.into();
+        self.config.appearance.text_secondary = p.text_secondary.into();
+        self.config.notifications.urgency_normal = p.accent.into();
+        self.colors = ThemeColors::from_config(&self.config);
+        self.bg_opacity = self.colors.background.alpha().clamp(0.45, 1.0);
+    }
+
+    /// Apply one of the curated `ACCENT_SWATCHES` live.
+    pub fn apply_accent_swatch(&mut self, index: usize) {
+        let Some((_, hex)) = ACCENT_SWATCHES.get(index) else {
+            return;
+        };
+        self.set_accent_hex(hex);
+    }
+
+    /// Set a muted/refined custom accent from Hue slider (`0.0..=1.0`).
+    pub fn set_accent_from_hue(&mut self, hue: f32) {
+        self.accent_hue = hue.clamp(0.0, 1.0);
+        // Restrained saturation (0.34) + crisp luminance (0.90) keeps the UI classy, never garish!
+        let col = hsv_to_color(self.accent_hue, 0.34, 0.90);
+        let hex = format_hex_color(col);
+        self.set_accent_hex(&hex);
+    }
+
+    fn set_accent_hex(&mut self, hex: &str) {
+        self.config.appearance.accent = hex.to_string();
+        self.config.notifications.urgency_normal = hex.to_string();
+        if let Some(c) = parse_hex_color(hex) {
+            // Derive harmonious slightly muted secondary tint from primary accent
+            let sec =
+                tiny_skia::Color::from_rgba(c.red() * 0.78, c.green() * 0.78, c.blue() * 0.78, 1.0)
+                    .unwrap_or(c);
+            self.config.appearance.accent_secondary = format_hex_color(sec);
+        }
+        self.colors = ThemeColors::from_config(&self.config);
+    }
+
+    /// Adjust notch background opacity live (`0.45..=1.0`).
+    pub fn set_background_opacity(&mut self, opacity: f32) {
+        let a = opacity.clamp(0.45, 1.0);
+        self.bg_opacity = a;
+        let bg = self.colors.background;
+        let bg_b = self.colors.background_bottom;
+        let top_new = tiny_skia::Color::from_rgba(bg.red(), bg.green(), bg.blue(), a).unwrap_or(bg);
+        let bot_new = tiny_skia::Color::from_rgba(
+            bg_b.red(),
+            bg_b.green(),
+            bg_b.blue(),
+            (a - 0.02).clamp(0.42, 1.0),
+        )
+        .unwrap_or(bg_b);
+        self.config.appearance.background = format_hex_color(top_new);
+        self.config.appearance.background_bottom = format_hex_color(bot_new);
+        self.colors = ThemeColors::from_config(&self.config);
     }
 
     /// Current animated notch silhouette in logical surface coordinates.
@@ -381,39 +507,65 @@ impl NotchState {
         }
     }
 
-    /// Compute the adaptive height required by `ExpandedHub` based on currently detected hardware & media.
+    /// Compute the adaptive height required by `ExpandedHub` for the currently active tab.
     pub fn compute_expanded_height(&self) -> f32 {
-        let mut h = 14.0; // top padding
-        h += 28.0; // header (workspaces + clock + DND)
+        let max_allowed = (self.canvas_height as f32 - 18.0).max(160.0);
+        let h = match self.hub_tab {
+            HubTab::Controls => {
+                let mut h = 12.0; // top pad
+                h += 28.0; // header (workspaces + clock + DND)
+                h += 28.0; // segmented hub tab bar
 
-        if self.config.modules.media && self.media.active {
-            h += 62.0; // media card + spacing
-        }
+                if self.config.modules.media && self.media.active {
+                    h += 58.0;
+                }
 
-        let mut control_rows = 0usize;
-        if self.config.modules.audio && self.audio_available {
-            control_rows += 1;
-        }
-        if self.config.brightness.enable_internal && self.internal_backlight.is_some() {
-            control_rows += 1;
-        }
-        if self.config.brightness.enable_ddcutil {
-            control_rows += self.external_displays.len().min(4);
-        }
-        if self.config.brightness.enable_kbd_backlight && self.kbd_backlight.is_some() {
-            control_rows += 1;
-        }
+                let mut control_rows = 0usize;
+                if self.config.modules.audio && self.audio_available {
+                    control_rows += 1;
+                }
+                if self.config.brightness.enable_internal && self.internal_backlight.is_some() {
+                    control_rows += 1;
+                }
+                if self.config.brightness.enable_ddcutil {
+                    control_rows += self.external_displays.len().min(3);
+                }
+                if self.config.brightness.enable_kbd_backlight && self.kbd_backlight.is_some() {
+                    control_rows += 1;
+                }
 
-        if control_rows > 0 {
-            h += 8.0 + (control_rows as f32) * 30.0;
-        }
+                if control_rows > 0 {
+                    h += 6.0 + (control_rows as f32) * 28.0;
+                }
 
-        // Quick info footer (date + active window + CPU/RAM telemetry)
-        h += 10.0 + 24.0 + 12.0;
+                // Quick audio devices strip (Mic mute + Output sink switcher) when audio available
+                if self.config.modules.audio && self.audio_available {
+                    h += 28.0;
+                }
 
-        let max_allowed = (self.canvas_height as f32 - 18.0).max(120.0);
-        let configured_min = (self.config.geometry.expanded_height as f32).min(156.0);
-        h.max(configured_min).min(max_allowed)
+                // System telemetry + live network speed strip (CPU | RAM | NET)
+                if self.config.modules.telemetry || self.config.modules.network {
+                    h += 44.0;
+                }
+
+                // Footer (Date + Active Window + Battery)
+                h += 28.0 + 10.0;
+                h
+            }
+            HubTab::Network => {
+                // Header (28) + Tabs (28) + Connection status card (54) + Toggles row (30)
+                // + Wi-Fi list (up to 5 rows * 25 = 125) + bottom pad
+                let rows = self.network.wifi_networks.len().clamp(1, 5) as f32;
+                12.0 + 28.0 + 28.0 + 58.0 + 32.0 + rows * 26.0 + 18.0
+            }
+            HubTab::Settings => {
+                // Header (28) + Tabs (28) + Themes (42) + Swatches + Hue + Opacity (84)
+                // + Motion preset (30) + Wallpaper picker (94) + pad
+                12.0 + 28.0 + 28.0 + 42.0 + 82.0 + 32.0 + 96.0 + 16.0
+            }
+        };
+
+        h.clamp(196.0, max_allowed)
     }
 
     /// Compute dynamic compact width taking active contextual pills into account.
@@ -426,8 +578,11 @@ impl NotchState {
         if self.config.modules.media && self.media.active {
             extra += 26.0;
         }
-        if self.audio_available && self.audio_muted {
-            extra += 22.0;
+        if self.audio_available && (self.audio_muted || self.audio_mic_muted) {
+            extra += 20.0;
+        }
+        if self.config.modules.network && !self.network.connected && self.network.nmcli_available {
+            extra += 18.0;
         }
         if self.show_low_battery_pill() {
             extra += 42.0;
@@ -450,7 +605,7 @@ impl NotchState {
             && self.battery.percent <= self.config.modules.low_battery_threshold
     }
 
-    /// Recompute spring targets from the current `NotchMode` and hover state.
+    /// Recompute spring targets from the current `NotchMode`, active tab, and hover state.
     pub fn sync_spring_targets(&mut self) {
         let g = &self.config.geometry;
         let a = &self.config.appearance;
@@ -523,7 +678,16 @@ impl NotchState {
             });
     }
 
-    /// Transition cleanly into a new mode with optional subtle tactile spring impulse.
+    /// Switch the active Expanded Hub tab with smooth height morphing.
+    pub fn set_hub_tab(&mut self, tab: HubTab) {
+        if self.hub_tab != tab {
+            self.hub_tab = tab;
+            self.drag_target = None;
+            self.sync_spring_targets();
+        }
+    }
+
+    /// Transition cleanly into a new mode.
     pub fn set_mode(&mut self, mode: NotchMode) {
         if self.mode == mode {
             self.sync_spring_targets();
@@ -545,8 +709,6 @@ impl NotchState {
             .set_target(osd_normalized_value(&osd));
         self.last_osd = Some(osd.clone());
 
-        // If the user is interacting with the Expanded Hub, animate the slider in place
-        // instead of collapsing the hub into a small OSD pill.
         if matches!(self.mode, NotchMode::ExpandedHub) {
             return false;
         }
@@ -562,7 +724,6 @@ impl NotchState {
         if self.dnd && item.urgency != crate::event::NotificationUrgency::Critical {
             return false;
         }
-        // Replace existing notification with same ID if present
         let dur = self.resolve_notification_timeout(&item);
         if let Some(active) = &mut self.active_notification {
             if active.id == item.id {
@@ -577,7 +738,6 @@ impl NotchState {
         self.notification_queue.retain(|n| n.id != item.id);
 
         if self.active_notification.is_some() {
-            // Promote newest notification to front while keeping previous in queue (max 8)
             if let Some(prev) = self.active_notification.take() {
                 if self.notification_queue.len() >= 8 {
                     self.notification_queue.pop_back();
@@ -586,7 +746,6 @@ impl NotchState {
             }
         }
 
-        let dur = self.resolve_notification_timeout(&item);
         self.active_notification = Some(item);
         self.notification_shown_at = Some(Instant::now());
         self.notification_duration = dur;
@@ -638,7 +797,7 @@ impl NotchState {
 
     fn resolve_notification_timeout(&self, item: &NotificationItem) -> Option<Duration> {
         match item.timeout_ms {
-            Some(0) => None, // persistent until dismissed
+            Some(0) => None,
             Some(ms) => Some(Duration::from_millis(ms.clamp(1000, 30_000))),
             None => Some(Duration::from_millis(
                 self.config.notifications.default_timeout_ms.max(1000),
@@ -669,7 +828,7 @@ impl NotchState {
             && self.media.active
             && self.media.playing
             && (self.springs.compact_opacity.current > 0.05
-                || self.springs.hub_opacity.current > 0.05)
+                || (self.springs.hub_opacity.current > 0.05 && self.hub_tab == HubTab::Controls))
     }
 
     /// Advance springs and any active visual animations. Returns `true` if another frame is needed.
@@ -679,7 +838,6 @@ impl NotchState {
             self.equalizer_phase = (self.equalizer_phase + dt * 5.2) % std::f32::consts::TAU;
             active = true;
         }
-        // If a timed notification is visible and not paused by hover, keep its hairline smooth
         if matches!(self.mode, NotchMode::Notification)
             && self.notification_duration.is_some()
             && !self.pointer_inside

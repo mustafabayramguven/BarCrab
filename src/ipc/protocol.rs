@@ -28,13 +28,15 @@ pub enum KbdBacklightAction {
     Cycle,
 }
 
-/// Volume control action.
+/// Volume / Audio control action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "value", rename_all = "kebab-case")]
 pub enum VolumeAction {
     Delta(i32),
     Set(u8),
     ToggleMute,
+    ToggleMicMute,
+    CycleSink,
 }
 
 /// Do Not Disturb control action.
@@ -61,6 +63,8 @@ pub enum ControlRequest {
         action: VolumeAction,
     },
     ToggleHub,
+    OpenNetwork,
+    OpenSettings,
     Dnd {
         action: DndAction,
     },
@@ -89,7 +93,12 @@ mod tests {
             ControlRequest::Volume {
                 action: VolumeAction::ToggleMute,
             },
+            ControlRequest::Volume {
+                action: VolumeAction::ToggleMicMute,
+            },
             ControlRequest::ToggleHub,
+            ControlRequest::OpenNetwork,
+            ControlRequest::OpenSettings,
         ];
 
         for req in reqs {

@@ -52,13 +52,15 @@ use crate::ipc::attach_ipc_server;
 use crate::ipc::protocol::{
     BrightnessTarget, ControlRequest, DndAction, KbdBacklightAction, ValueChange, VolumeAction,
 };
+use crate::network::NetworkController;
 use crate::render::notch::IntRect;
 use crate::render::Renderer;
 use crate::state::{
-    DragTarget, HitAction, InternalBacklightState, KbdBacklightState, NotchMode, NotchState,
-    OsdKind,
+    DragTarget, HitAction, HubTab, InternalBacklightState, KbdBacklightState, NotchMode,
+    NotchState, OsdKind,
 };
 use crate::telemetry::{read_initial_battery, TelemetrySampler};
+use crate::wallpaper::WallpaperManager;
 
 /// Entrypoint launching the Wayland layer-shell application and `calloop` event loop.
 pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
@@ -92,6 +94,8 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
     let dbus = DbusHandle::start(&config, event_tx.clone());
     let audio = AudioController::start(event_tx.clone());
     let brightness = BrightnessManager::start(&config.brightness, event_tx.clone());
+    let network = NetworkController::start(event_tx.clone());
+    let wallpaper = WallpaperManager::new();
 
     let mut state = NotchState::new(config.clone());
     if state.config.modules.battery {
@@ -138,6 +142,7 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         shm,
         qh: qh.clone(),
         loop_handle: loop_handle.clone(),
+        event_tx,
 
         layer,
         pool,
@@ -150,10 +155,13 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         renderer,
         config_path,
         _config_watcher: config_watcher,
+        last_self_save: None,
         compositor_backend,
         dbus,
         audio,
         brightness,
+        network,
+        wallpaper,
         telemetry_sampler: TelemetrySampler::new(),
 
         frame_pending: false,
@@ -236,6 +244,7 @@ struct BarCrabApp {
     shm: Shm,
     qh: QueueHandle<Self>,
     loop_handle: LoopHandle<'static, Self>,
+    event_tx: channel::Sender<AppEvent>,
 
     layer: LayerSurface,
     pool: SlotPool,
@@ -248,10 +257,13 @@ struct BarCrabApp {
     renderer: Renderer,
     config_path: PathBuf,
     _config_watcher: Option<RecommendedWatcher>,
+    last_self_save: Option<Instant>,
     compositor_backend: Box<dyn CompositorBackend>,
     dbus: DbusHandle,
     audio: AudioController,
     brightness: BrightnessManager,
+    network: NetworkController,
+    wallpaper: WallpaperManager,
     telemetry_sampler: TelemetrySampler,
 
     // Zero-idle-redraw & damage state
@@ -443,8 +455,24 @@ impl BarCrabApp {
 
         self.state.set_mode(NotchMode::ExpandedHub);
 
-        // Sample CPU/RAM ONLY while ExpandedHub is open!
-        if self.state.config.modules.telemetry && self.telemetry_timer.is_none() {
+        // Refresh active tab's lazy data on demand (zero background polling in idle)
+        match self.state.hub_tab {
+            HubTab::Network => self.network.refresh(false),
+            HubTab::Settings => {
+                if self.state.wallpapers.is_empty() {
+                    self.wallpaper.scan_directory(
+                        self.state.config.wallpaper.directory.clone(),
+                        self.event_tx.clone(),
+                    );
+                }
+            }
+            HubTab::Controls => {}
+        }
+
+        // Sample CPU, RAM & live network speed ONLY while ExpandedHub is open!
+        if (self.state.config.modules.telemetry || self.state.config.modules.network)
+            && self.telemetry_timer.is_none()
+        {
             self.state.telemetry = self.telemetry_sampler.sample();
             let res = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_secs(1)),
@@ -465,9 +493,35 @@ impl BarCrabApp {
         self.request_redraw();
     }
 
+    fn select_hub_tab(&mut self, tab: HubTab) {
+        self.state.set_hub_tab(tab);
+        match tab {
+            HubTab::Network => self.network.refresh(false),
+            HubTab::Settings => {
+                self.wallpaper.scan_directory(
+                    self.state.config.wallpaper.directory.clone(),
+                    self.event_tx.clone(),
+                );
+            }
+            HubTab::Controls => {}
+        }
+        self.request_redraw();
+    }
+
+    fn persist_config(&mut self) {
+        self.last_self_save = Some(Instant::now());
+        if let Err(err) = self.state.config.save_to_path(&self.config_path) {
+            warn!(
+                "Failed to persist settings to {}: {err}",
+                self.config_path.display()
+            );
+        }
+    }
+
     fn leave_expanded_hub(&mut self) {
         Self::cancel_timer(&self.loop_handle, &mut self.hub_close_timer);
         Self::cancel_timer(&self.loop_handle, &mut self.telemetry_timer);
+        self.telemetry_sampler.reset();
         self.state.drag_target = None;
 
         if self.state.active_notification.is_some() {
@@ -538,6 +592,13 @@ impl BarCrabApp {
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::ConfigReloaded(cfg) => {
+                // Skip redundant reload immediately triggered by our own Settings panel save
+                if self
+                    .last_self_save
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                {
+                    return;
+                }
                 self.brightness.update_config(&cfg.brightness);
                 self.layer.set_exclusive_zone(cfg.geometry.exclusive_zone);
                 self.state.apply_config(*cfg);
@@ -560,12 +621,18 @@ impl BarCrabApp {
             AppEvent::AudioChanged {
                 volume,
                 muted,
+                mic_muted,
+                sink_label,
                 available,
                 show_osd,
             } => {
                 self.state.audio_available = available;
                 self.state.audio_volume = volume;
                 self.state.audio_muted = muted;
+                self.state.audio_mic_muted = mic_muted;
+                if !sink_label.is_empty() {
+                    self.state.audio_sink_label = sink_label;
+                }
                 self.state
                     .springs
                     .volume
@@ -668,6 +735,23 @@ impl BarCrabApp {
             AppEvent::BatteryChanged(bat) => {
                 self.state.battery = bat;
                 self.state.sync_spring_targets();
+                self.request_redraw();
+            }
+            AppEvent::NetworkUpdated(net) => {
+                self.state.network = net;
+                self.state.sync_spring_targets();
+                self.request_redraw();
+            }
+            AppEvent::WallpapersLoaded { directory, files } => {
+                self.state.wallpaper_dir = directory;
+                self.state.wallpapers = files;
+                self.state.wallpaper_page = 0;
+                self.request_redraw();
+            }
+            AppEvent::WallpaperApplied { path, status } => {
+                self.state.config.wallpaper.current = path;
+                self.state.wallpaper_status = status;
+                self.persist_config();
                 self.request_redraw();
             }
         }
@@ -800,6 +884,16 @@ impl BarCrabApp {
                     "{\"ok\":true,\"mode\":\"expanded-hub\"}".into()
                 }
             }
+            ControlRequest::OpenNetwork => {
+                self.state.hub_tab = HubTab::Network;
+                self.enter_expanded_hub();
+                "{\"ok\":true,\"tab\":\"network\"}".into()
+            }
+            ControlRequest::OpenSettings => {
+                self.state.hub_tab = HubTab::Settings;
+                self.enter_expanded_hub();
+                "{\"ok\":true,\"tab\":\"settings\"}".into()
+            }
             ControlRequest::Brightness { target, change } => {
                 let resolved = match target {
                     BrightnessTarget::Internal => BrightnessTarget::Internal,
@@ -886,6 +980,19 @@ impl BarCrabApp {
                     self.request_redraw();
                     format!("{{\"ok\":true,\"muted\":{}}}", self.state.audio_muted)
                 }
+                VolumeAction::ToggleMicMute => {
+                    self.state.audio_mic_muted = !self.state.audio_mic_muted;
+                    self.audio.toggle_mic_mute();
+                    self.request_redraw();
+                    format!(
+                        "{{\"ok\":true,\"mic_muted\":{}}}",
+                        self.state.audio_mic_muted
+                    )
+                }
+                VolumeAction::CycleSink => {
+                    self.audio.cycle_sink();
+                    "{\"ok\":true,\"cycled_sink\":true}".into()
+                }
                 VolumeAction::Delta(d) => {
                     let next = (self.state.audio_volume as i32 + d).clamp(0, 150) as u8;
                     self.apply_volume(next, true);
@@ -944,7 +1051,16 @@ impl BarCrabApp {
                     "audio": {
                         "available": self.state.audio_available,
                         "volume": self.state.audio_volume,
-                        "muted": self.state.audio_muted
+                        "muted": self.state.audio_muted,
+                        "mic_muted": self.state.audio_mic_muted,
+                        "sink": self.state.audio_sink_label
+                    },
+                    "network": {
+                        "connected": self.state.network.connected,
+                        "name": self.state.network.active_name,
+                        "ip": self.state.network.ip_addr,
+                        "wifi_enabled": self.state.network.wifi_enabled,
+                        "bluetooth_enabled": self.state.network.bluetooth_enabled
                     },
                     "internal_brightness": self.state.internal_backlight.as_ref().map(|b| serde_json::json!({
                         "device": b.device,
@@ -1001,6 +1117,17 @@ impl BarCrabApp {
                         let _ = self.apply_kbd_backlight(lvl, false);
                     }
                 }
+            }
+            DragTarget::AccentHue { x, w } => {
+                let hue = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                self.state.set_accent_from_hue(hue);
+                self.request_redraw();
+            }
+            DragTarget::BgOpacity { x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                let opacity = 0.45 + frac * 0.55;
+                self.state.set_background_opacity(opacity);
+                self.request_redraw();
             }
         }
     }
@@ -1296,6 +1423,9 @@ impl PointerHandler for BarCrabApp {
                         Some(HitAction::Workspace(id)) => {
                             self.compositor_backend.focus_workspace(id);
                         }
+                        Some(HitAction::SelectTab(tab)) => {
+                            self.select_hub_tab(tab);
+                        }
                         Some(HitAction::ToggleDnd) => {
                             self.state.dnd = !self.state.dnd;
                             self.state.sync_spring_targets();
@@ -1308,6 +1438,14 @@ impl PointerHandler for BarCrabApp {
                             self.state.audio_muted = !self.state.audio_muted;
                             self.audio.toggle_mute();
                             self.request_redraw();
+                        }
+                        Some(HitAction::AudioMicMute) => {
+                            self.state.audio_mic_muted = !self.state.audio_mic_muted;
+                            self.audio.toggle_mic_mute();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::AudioCycleSink) => {
+                            self.audio.cycle_sink();
                         }
                         Some(HitAction::AudioSlider { x, w }) => {
                             let drag = DragTarget::Audio { x, w };
@@ -1332,6 +1470,96 @@ impl PointerHandler for BarCrabApp {
                         Some(HitAction::KbdBacklightLevel { level }) => {
                             let _ = self.apply_kbd_backlight(level, false);
                         }
+                        Some(HitAction::WifiToggle) => {
+                            let next = !self.state.network.wifi_enabled;
+                            self.state.network.wifi_enabled = next;
+                            self.network.set_wifi_enabled(next);
+                            self.request_redraw();
+                        }
+                        Some(HitAction::BluetoothToggle) => {
+                            let next = !self.state.network.bluetooth_enabled;
+                            self.state.network.bluetooth_enabled = next;
+                            self.network.set_bluetooth_enabled(next);
+                            self.request_redraw();
+                        }
+                        Some(HitAction::WifiRescan) => {
+                            self.network.refresh(true);
+                        }
+                        Some(HitAction::WifiConnect(idx)) => {
+                            if let Some(net) = self.state.network.wifi_networks.get(idx).cloned() {
+                                if net.in_use {
+                                    self.network
+                                        .disconnect_device(self.state.network.device.clone());
+                                } else {
+                                    self.network.connect_wifi(net.ssid);
+                                }
+                            }
+                        }
+                        Some(HitAction::ApplyThemePreset(idx)) => {
+                            self.state.apply_theme_preset(idx);
+                            self.persist_config();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::SelectAccentSwatch(idx)) => {
+                            self.state.apply_accent_swatch(idx);
+                            self.persist_config();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::AccentHueSlider { x, w }) => {
+                            let drag = DragTarget::AccentHue { x, w };
+                            self.state.drag_target = Some(drag);
+                            self.apply_slider_drag(drag, px);
+                        }
+                        Some(HitAction::BgOpacitySlider { x, w }) => {
+                            let drag = DragTarget::BgOpacity { x, w };
+                            self.state.drag_target = Some(drag);
+                            self.apply_slider_drag(drag, px);
+                        }
+                        Some(HitAction::SetAnimPreset(preset)) => {
+                            self.state.config.animation.preset = preset;
+                            self.state.config.animation.stiffness = None;
+                            self.state.config.animation.damping = None;
+                            self.state.springs.apply_config_params(&self.state.config);
+                            self.persist_config();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::WallpaperPrev) => {
+                            if !self.state.wallpapers.is_empty() {
+                                let pages = self.state.wallpapers.len().div_ceil(3);
+                                self.state.wallpaper_page = if self.state.wallpaper_page == 0 {
+                                    pages.saturating_sub(1)
+                                } else {
+                                    self.state.wallpaper_page - 1
+                                };
+                                self.request_redraw();
+                            }
+                        }
+                        Some(HitAction::WallpaperNext) => {
+                            if !self.state.wallpapers.is_empty() {
+                                let pages = self.state.wallpapers.len().div_ceil(3);
+                                self.state.wallpaper_page =
+                                    (self.state.wallpaper_page + 1) % pages.max(1);
+                                self.request_redraw();
+                            }
+                        }
+                        Some(HitAction::WallpaperBrowse) => {
+                            self.wallpaper.pick_file_dialog(
+                                self.state.wallpaper_dir.clone(),
+                                self.state.config.wallpaper.command.clone(),
+                                self.event_tx.clone(),
+                            );
+                        }
+                        Some(HitAction::WallpaperSelect(idx)) => {
+                            if let Some(path) = self.state.wallpapers.get(idx).cloned() {
+                                self.state.wallpaper_status = "Applying…".into();
+                                self.wallpaper.apply(
+                                    path,
+                                    self.state.config.wallpaper.command.clone(),
+                                    self.event_tx.clone(),
+                                );
+                                self.request_redraw();
+                            }
+                        }
                         Some(HitAction::NotificationPrimary) => {
                             Self::cancel_timer(&self.loop_handle, &mut self.notif_timer);
                             let has_default = self
@@ -1351,7 +1579,6 @@ impl PointerHandler for BarCrabApp {
                             self.request_redraw();
                         }
                         None => {
-                            // Clicking idle notch body toggles Expanded Hub immediately
                             if matches!(
                                 self.state.mode,
                                 NotchMode::Idle | NotchMode::TransientOsd(_)
@@ -1362,7 +1589,13 @@ impl PointerHandler for BarCrabApp {
                     }
                 }
                 PointerEventKind::Release { .. } => {
-                    if self.state.drag_target.take().is_some() {
+                    if let Some(ended) = self.state.drag_target.take() {
+                        if matches!(
+                            ended,
+                            DragTarget::AccentHue { .. } | DragTarget::BgOpacity { .. }
+                        ) {
+                            self.persist_config();
+                        }
                         self.request_redraw();
                     }
                 }

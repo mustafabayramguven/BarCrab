@@ -9,10 +9,12 @@ mod config;
 mod dbus;
 mod event;
 mod ipc;
+mod network;
 mod physics;
 mod render;
 mod state;
 mod telemetry;
+mod wallpaper;
 
 use std::process::ExitCode;
 
