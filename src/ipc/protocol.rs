@@ -48,7 +48,17 @@ pub enum DndAction {
     Off,
 }
 
-/// Top-level IPC control request sent by `barcrab ctl ...`.
+/// Horizontal dodge control action (`barcrab dodge left|right|center|toggle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DodgeAction {
+    Left,
+    Right,
+    Center,
+    Toggle,
+}
+
+/// Top-level IPC control request sent by `barcrab ctl ...` / `barcrab dodge ...`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum ControlRequest {
@@ -64,7 +74,17 @@ pub enum ControlRequest {
     },
     ToggleHub,
     OpenNetwork,
+    OpenCalendar,
+    OpenNotifications,
+    ClearNotifications,
     OpenSettings,
+    SetOutput {
+        output: String,
+    },
+    Dodge {
+        action: DodgeAction,
+    },
+    PokeCompanion,
     Dnd {
         action: DndAction,
     },
@@ -98,7 +118,20 @@ mod tests {
             },
             ControlRequest::ToggleHub,
             ControlRequest::OpenNetwork,
+            ControlRequest::OpenCalendar,
+            ControlRequest::OpenNotifications,
+            ControlRequest::ClearNotifications,
             ControlRequest::OpenSettings,
+            ControlRequest::SetOutput {
+                output: "DP-1".into(),
+            },
+            ControlRequest::Dodge {
+                action: DodgeAction::Left,
+            },
+            ControlRequest::Dodge {
+                action: DodgeAction::Toggle,
+            },
+            ControlRequest::PokeCompanion,
         ];
 
         for req in reqs {

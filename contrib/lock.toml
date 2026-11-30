@@ -1,0 +1,54 @@
+# BarCrab Lockscreen (`barcrab-lock` / `barcrab lock`)
+# Hyprlock-inspired configuration for Wayland (`ext-session-lock-v1`).
+
+[general]
+hide_cursor = true
+grace_seconds = 0
+ignore_empty_input = true
+# PAM service under /etc/pam.d/ (automatically falls back to "login" if not installed)
+pam_service = "barcrab-lock"
+# Optional monitor name (e.g. "DP-1", "eDP-1"); empty = compositor default / first output
+primary_output = ""
+show_clock_on_secondary = true
+
+[background]
+# "solid" | "image" | "screenshot_blur"
+mode = "solid"
+color = "#0a0a0c"
+image_path = ""
+blur_radius = 18
+dim_opacity = 0.52
+
+[eyes]
+enabled = true
+scale = 5.0
+color = "#f8faff"
+pupil_color = "#090b10"
+# Eyes slyly glance back when you pause typing, then snap away guiltily on next keypress
+sneaky_peek = true
+sneaky_peek_delay_ms = 2000
+
+[clock]
+enabled = true
+format = "%H:%M"
+font_size = 74
+color = "#f5f5f7"
+
+[date]
+enabled = true
+format = "%A, %d %B"
+font_size = 19
+color = "#a1a1aa"
+
+[input_field]
+width = 300
+height = 46
+border_radius = 23
+background = "#15151bf0"
+border_color = "#30303d"
+focus_border_color = "#e4e4e7"
+error_color = "#ef4444"
+dot_color = "#f8fafc"
+placeholder = "Password..."
+fail_text = "Wrong password"
+caps_lock_warning = true

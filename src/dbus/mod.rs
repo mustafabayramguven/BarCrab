@@ -4,6 +4,7 @@
 pub mod mpris;
 pub mod notifications;
 pub mod power;
+pub mod tray;
 
 use std::sync::Arc;
 use std::thread;
@@ -31,6 +32,13 @@ pub enum DbusCommand {
         id: u32,
         reason: u32,
     },
+    TrayAction {
+        bus_name: String,
+        object_path: String,
+        method: &'static str,
+        x: i32,
+        y: i32,
+    },
     SetLogin1Brightness {
         subsystem: &'static str,
         device: String,
@@ -53,6 +61,7 @@ impl DbusHandle {
         let (tx, rx) = async_channel::unbounded::<DbusCommand>();
         let enable_notifications = cfg.notifications.enabled;
         let enable_mpris = cfg.modules.media;
+        let enable_tray = cfg.modules.tray;
         let enable_kbd = cfg.brightness.enable_kbd_backlight;
         let enable_battery = cfg.modules.battery;
 
@@ -66,6 +75,7 @@ impl DbusHandle {
                     event_tx,
                     enable_notifications,
                     enable_mpris,
+                    enable_tray,
                     enable_kbd,
                     enable_battery,
                 )));
@@ -99,6 +109,23 @@ impl DbusHandle {
             .try_send(DbusCommand::NotificationClosed { id, reason });
     }
 
+    pub fn tray_action(
+        &self,
+        bus_name: String,
+        object_path: String,
+        method: &'static str,
+        x: i32,
+        y: i32,
+    ) {
+        let _ = self.tx.try_send(DbusCommand::TrayAction {
+            bus_name,
+            object_path,
+            method,
+            x,
+            y,
+        });
+    }
+
     pub fn set_login1_brightness(&self, subsystem: &'static str, device: String, raw: u32) {
         let _ = self.tx.try_send(DbusCommand::SetLogin1Brightness {
             subsystem,
@@ -115,19 +142,21 @@ impl DbusHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dbus_worker(
     ex: &LocalExecutor<'_>,
     rx: async_channel::Receiver<DbusCommand>,
     event_tx: Sender<AppEvent>,
     enable_notifications: bool,
     enable_mpris: bool,
+    enable_tray: bool,
     enable_kbd: bool,
     enable_battery: bool,
 ) {
     let session_conn = match Connection::session().await {
         Ok(c) => Some(c),
         Err(err) => {
-            warn!("Session D-Bus unavailable ({err}); MPRIS & notifications disabled");
+            warn!("Session D-Bus unavailable ({err}); MPRIS, tray & notifications disabled");
             None
         }
     };
@@ -153,6 +182,14 @@ async fn run_dbus_worker(
             let active_bus = mpris_ctrl.active_bus_handle();
             ex.spawn(async move {
                 mpris::run_mpris_watcher(m_conn, m_tx, active_bus).await;
+            })
+            .detach();
+        }
+        if enable_tray {
+            let t_conn = sconn.clone();
+            let t_tx = event_tx.clone();
+            ex.spawn(async move {
+                tray::run_tray_host(t_conn, t_tx).await;
             })
             .detach();
         }
@@ -207,6 +244,17 @@ async fn run_dbus_worker(
                     if let Some(ref sconn) = session_conn {
                         notifications::emit_closed(sconn, id, reason).await;
                     }
+                }
+            }
+            DbusCommand::TrayAction {
+                bus_name,
+                object_path,
+                method,
+                x,
+                y,
+            } => {
+                if let Some(ref sconn) = session_conn {
+                    tray::invoke_tray_action(sconn, &bus_name, &object_path, method, x, y).await;
                 }
             }
             DbusCommand::SetLogin1Brightness {

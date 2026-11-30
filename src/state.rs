@@ -1,20 +1,22 @@
-//! Notch state machine, multi-tab Expanded Hub (`Controls` | `Network` | `Settings`),
+//! Notch state machine, multi-tab Expanded Hub
+//! (`Controls` | `Network` | `Calendar` | `Alerts` | `Settings`),
 //! spring animation bank, hit-test registry, and slider drag state.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Datelike, Local, Timelike};
 
 use crate::config::{
-    format_hex_color, hsv_to_color, parse_hex_color, AnimationPreset, Config, ThemeColors,
-    ACCENT_SWATCHES, THEME_PRESETS,
+    format_hex_color, hsv_to_color, parse_hex_color, AnimationPreset, Config, DodgeMode,
+    ThemeColors, ACCENT_SWATCHES, THEME_PRESETS,
 };
 use crate::event::{
     BatteryState, ExternalDisplayState, MediaState, NetworkState, NotificationItem,
-    TelemetrySnapshot, WorkspaceInfo,
+    NotificationUrgency, OutputOption, TelemetrySnapshot, TrayItem, WorkspaceInfo,
 };
+use crate::ipc::protocol::DodgeAction;
 use crate::physics::{Spring, SpringParams};
 use crate::render::notch::NotchGeometry;
 
@@ -44,7 +46,24 @@ pub enum HubTab {
     #[default]
     Controls,
     Network,
+    Calendar,
+    Alerts,
     Settings,
+}
+
+/// Number of notification history cards shown per page in the `Alerts` tab.
+pub const HISTORY_PAGE_SIZE: usize = 4;
+
+/// A notification retained in the in-memory history (`Alerts` tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationHistoryEntry {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub urgency: NotificationUrgency,
+    pub timestamp: String,
+    pub unread: bool,
 }
 
 /// Interactive controls exposed by the current notch layout.
@@ -69,16 +88,32 @@ pub enum HitAction {
     BluetoothToggle,
     WifiRescan,
     WifiConnect(usize),
-    // Settings tab actions (Theme, Accent color, Opacity, Animation, Wallpaper)
+    // Settings tab actions (Theme, Accent color, Opacity, Animation, Monitor, Companion, Wallpaper)
     ApplyThemePreset(usize),
     SelectAccentSwatch(usize),
     AccentHueSlider { x: f32, w: f32 },
     BgOpacitySlider { x: f32, w: f32 },
     SetAnimPreset(AnimationPreset),
+    SelectOutput(Option<usize>),
+    ToggleCompanion,
     WallpaperPrev,
     WallpaperNext,
     WallpaperBrowse,
     WallpaperSelect(usize),
+    // Companion, Edge Telemetry Meters & System Tray
+    PokeCompanion,
+    DismissQuestion,
+    TelemetryBar { is_cpu: bool },
+    TrayItem(usize),
+    // Calendar tab actions
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    CalendarToday,
+    // Alerts (notification history) tab actions
+    HistoryPrevPage,
+    HistoryNextPage,
+    HistoryDismiss(usize),
+    HistoryClearAll,
     // Notification
     NotificationPrimary,
 }
@@ -119,6 +154,25 @@ pub enum NotchMode {
     TransientOsd(OsdKind),
 }
 
+/// Horizontal dock position along the top screen edge (driven by right-click dodge or IPC).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BarHorizontalPos {
+    #[default]
+    Center,
+    Left,
+    Right,
+}
+
+impl BarHorizontalPos {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 /// Internal display backlight state.
 #[derive(Debug, Clone)]
 pub struct InternalBacklightState {
@@ -153,6 +207,7 @@ impl KbdBacklightState {
 pub struct NotchSprings {
     pub width: Spring,
     pub height: Spring,
+    pub pos_x: Spring,
     pub corner_radius: Spring,
     pub wing_radius: Spring,
     pub compact_opacity: Spring,
@@ -165,11 +220,18 @@ pub struct NotchSprings {
     pub kbd_backlight: Spring,
     pub media_progress: Spring,
     pub osd_value: Spring,
+    pub eye_look_x: Spring,
+    pub eye_look_y: Spring,
+    pub eye_curious: Spring,
+    pub eye_sleepy: Spring,
+    pub ram_level: Spring,
+    pub cpu_level: Spring,
+    pub eq_bars: [Spring; 5],
     pub external_brightness: Vec<(u8, Spring)>,
 }
 
 impl NotchSprings {
-    pub fn new(cfg: &Config) -> Self {
+    pub fn new(cfg: &Config, initial_screen_center_x: f32) -> Self {
         let params = SpringParams::from_config(&cfg.animation);
         let brisk = params.brisk();
         let crit = params.crit_damped();
@@ -177,6 +239,7 @@ impl NotchSprings {
         Self {
             width: Spring::new(cfg.geometry.compact_width as f32, params),
             height: Spring::new(cfg.geometry.compact_height as f32, params),
+            pos_x: Spring::new(initial_screen_center_x, params),
             corner_radius: Spring::new(cfg.appearance.corner_radius, params),
             wing_radius: Spring::new(cfg.appearance.wing_radius, params),
             compact_opacity: Spring::normalized(1.0, crit),
@@ -189,6 +252,19 @@ impl NotchSprings {
             kbd_backlight: Spring::normalized(0.0, brisk),
             media_progress: Spring::normalized(0.0, brisk),
             osd_value: Spring::normalized(0.0, brisk),
+            eye_look_x: Spring::normalized(0.0, brisk),
+            eye_look_y: Spring::normalized(0.25, brisk),
+            eye_curious: Spring::normalized(0.0, crit),
+            eye_sleepy: Spring::normalized(0.0, crit),
+            ram_level: Spring::normalized(0.0, crit),
+            cpu_level: Spring::normalized(0.0, crit),
+            eq_bars: [
+                Spring::normalized(0.0, brisk),
+                Spring::normalized(0.0, brisk),
+                Spring::normalized(0.0, brisk),
+                Spring::normalized(0.0, brisk),
+                Spring::normalized(0.0, brisk),
+            ],
             external_brightness: Vec::new(),
         }
     }
@@ -200,6 +276,7 @@ impl NotchSprings {
 
         self.width.set_params(params);
         self.height.set_params(params);
+        self.pos_x.set_params(params);
         self.corner_radius.set_params(params);
         self.wing_radius.set_params(params);
         self.compact_opacity.set_params(crit);
@@ -212,6 +289,15 @@ impl NotchSprings {
         self.kbd_backlight.set_params(brisk);
         self.media_progress.set_params(brisk);
         self.osd_value.set_params(brisk);
+        self.eye_look_x.set_params(brisk);
+        self.eye_look_y.set_params(brisk);
+        self.eye_curious.set_params(crit);
+        self.eye_sleepy.set_params(crit);
+        self.ram_level.set_params(crit);
+        self.cpu_level.set_params(crit);
+        for bar in &mut self.eq_bars {
+            bar.set_params(brisk);
+        }
         for (_, sp) in &mut self.external_brightness {
             sp.set_params(brisk);
         }
@@ -222,6 +308,7 @@ impl NotchSprings {
         let mut moving = false;
         moving |= self.width.advance(dt);
         moving |= self.height.advance(dt);
+        moving |= self.pos_x.advance(dt);
         moving |= self.corner_radius.advance(dt);
         moving |= self.wing_radius.advance(dt);
         moving |= self.compact_opacity.advance(dt);
@@ -234,6 +321,15 @@ impl NotchSprings {
         moving |= self.kbd_backlight.advance(dt);
         moving |= self.media_progress.advance(dt);
         moving |= self.osd_value.advance(dt);
+        moving |= self.eye_look_x.advance(dt);
+        moving |= self.eye_look_y.advance(dt);
+        moving |= self.eye_curious.advance(dt);
+        moving |= self.eye_sleepy.advance(dt);
+        moving |= self.ram_level.advance(dt);
+        moving |= self.cpu_level.advance(dt);
+        for bar in &mut self.eq_bars {
+            moving |= bar.advance(dt);
+        }
         for (_, sp) in &mut self.external_brightness {
             moving |= sp.advance(dt);
         }
@@ -243,6 +339,7 @@ impl NotchSprings {
     pub fn is_moving(&self) -> bool {
         self.width.is_moving()
             || self.height.is_moving()
+            || self.pos_x.is_moving()
             || self.corner_radius.is_moving()
             || self.wing_radius.is_moving()
             || self.compact_opacity.is_moving()
@@ -255,6 +352,13 @@ impl NotchSprings {
             || self.kbd_backlight.is_moving()
             || self.media_progress.is_moving()
             || self.osd_value.is_moving()
+            || self.eye_look_x.is_moving()
+            || self.eye_look_y.is_moving()
+            || self.eye_curious.is_moving()
+            || self.eye_sleepy.is_moving()
+            || self.ram_level.is_moving()
+            || self.cpu_level.is_moving()
+            || self.eq_bars.iter().any(Spring::is_moving)
             || self.external_brightness.iter().any(|(_, s)| s.is_moving())
     }
 
@@ -284,6 +388,9 @@ pub struct NotchState {
     pub colors: ThemeColors,
     pub canvas_width: u32,
     pub canvas_height: u32,
+    pub output_width: f32,
+    pub dock_pos: BarHorizontalPos,
+    pub last_dodge_side: BarHorizontalPos,
     pub mode: NotchMode,
     pub hub_tab: HubTab,
     pub springs: NotchSprings,
@@ -311,9 +418,12 @@ pub struct NotchState {
     pub audio_muted: bool,
     pub audio_mic_muted: bool,
     pub audio_sink_label: String,
+    pub audio_spectrum_active: bool,
     pub battery: BatteryState,
     pub network: NetworkState,
     pub telemetry: TelemetrySnapshot,
+    pub tray_items: Vec<TrayItem>,
+    pub available_outputs: Vec<OutputOption>,
 
     // Brightness & lighting
     pub internal_backlight: Option<InternalBacklightState>,
@@ -336,11 +446,26 @@ pub struct NotchState {
     pub notification_duration: Option<Duration>,
     pub notification_remaining_on_pause: Option<Duration>,
 
+    // Notification history (`Alerts` tab) — recorded even while DND is active
+    pub notification_history: VecDeque<NotificationHistoryEntry>,
+    pub notif_history_page: usize,
+
+    // Calendar tab month currently displayed
+    pub calendar_year: i32,
+    pub calendar_month: u32,
+
+    // Persistent Concept B shadow-cat eye companion state
+    pub companion_question: Option<String>,
+    pub companion_question_idx: usize,
+    pub blink_phase: Option<f32>,
+    pub blink_remaining: u8,
+    pub rng_state: u64,
+
     // Last OSD displayed (retained during fade-out so content doesn't vanish abruptly)
     pub last_osd: Option<OsdKind>,
     pub osd_shown_at: Option<Instant>,
 
-    // Mini equalizer phase (only advances while playing & visible)
+    // Mini equalizer phase (fallback when real PCM monitor isn't active)
     pub equalizer_phase: f32,
 }
 
@@ -349,16 +474,25 @@ impl NotchState {
         let colors = ThemeColors::from_config(&config);
         let (canvas_width, canvas_height) =
             config.geometry.canvas_size(config.appearance.wing_radius);
-        let springs = NotchSprings::new(&config);
+        let output_width = 1920.0_f32.max(canvas_width as f32);
+        let springs = NotchSprings::new(&config, output_width * 0.5);
         let dnd = config.notifications.dnd_on_startup;
         let bg_opacity = colors.background.alpha().clamp(0.45, 1.0);
         let wallpaper_dir = config.wallpaper.directory.clone();
+        let today = Local::now().date_naive();
+        let seed = (Local::now().timestamp_subsec_nanos() as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (std::process::id() as u64)
+            ^ 0xD155_1201;
 
         let mut state = Self {
             config,
             colors,
             canvas_width,
             canvas_height,
+            output_width,
+            dock_pos: BarHorizontalPos::Center,
+            last_dodge_side: BarHorizontalPos::Right,
             mode: NotchMode::Idle,
             hub_tab: HubTab::Controls,
             springs,
@@ -366,7 +500,7 @@ impl NotchState {
             pointer_pos: (0.0, 0.0),
             hovered_action: None,
             drag_target: None,
-            hit_regions: Vec::with_capacity(48),
+            hit_regions: Vec::with_capacity(64),
             workspaces: Vec::new(),
             active_window: String::new(),
             focused_output: String::new(),
@@ -378,9 +512,12 @@ impl NotchState {
             audio_muted: false,
             audio_mic_muted: false,
             audio_sink_label: "Speakers".into(),
+            audio_spectrum_active: false,
             battery: BatteryState::default(),
             network: NetworkState::default(),
             telemetry: TelemetrySnapshot::default(),
+            tray_items: Vec::new(),
+            available_outputs: Vec::new(),
             internal_backlight: None,
             external_displays: Vec::new(),
             kbd_backlight: None,
@@ -396,6 +533,15 @@ impl NotchState {
             notification_shown_at: None,
             notification_duration: None,
             notification_remaining_on_pause: None,
+            notification_history: VecDeque::new(),
+            notif_history_page: 0,
+            calendar_year: today.year(),
+            calendar_month: today.month(),
+            companion_question: None,
+            companion_question_idx: 0,
+            blink_phase: None,
+            blink_remaining: 0,
+            rng_state: seed.max(1),
             last_osd: None,
             osd_shown_at: None,
             equalizer_phase: 0.0,
@@ -488,28 +634,151 @@ impl NotchState {
         self.colors = ThemeColors::from_config(&self.config);
     }
 
+    /// Update active monitor logical width (1080p, 1440p, 2x HiDPI, multi-monitor)
+    /// and re-clamp horizontal position smoothly (snapping if currently idle/settled).
+    pub fn set_output_width(&mut self, width: u32, snap_if_settled: bool) {
+        let new_w = (width as f32).max(self.canvas_width as f32);
+        if (new_w - self.output_width).abs() < 0.5 {
+            return;
+        }
+        let was_settled = !self.springs.pos_x.is_moving();
+        self.output_width = new_w;
+        let tx = self
+            .compute_target_screen_x(self.springs.width.target, self.springs.wing_radius.target);
+        if snap_if_settled && was_settled {
+            self.springs.pos_x.snap(tx);
+        } else {
+            self.springs.pos_x.set_target(tx);
+        }
+    }
+
+    /// Compute the target screen-space horizontal center X (logical px) for the current
+    /// `dock_pos` and notch dimensions, guaranteed never to overflow past screen edges.
+    pub fn compute_target_screen_x(&self, target_width: f32, wing_radius: f32) -> f32 {
+        let edge_pad = self.config.geometry.dodge_edge_padding.min(200) as f32;
+        let half_span = target_width * 0.5 + wing_radius;
+        let min_x = (edge_pad + half_span).min(self.output_width * 0.5);
+        let max_x = (self.output_width - edge_pad - half_span).max(min_x);
+        match self.dock_pos {
+            BarHorizontalPos::Center => (self.output_width * 0.5).clamp(min_x, max_x),
+            BarHorizontalPos::Left => min_x,
+            BarHorizontalPos::Right => max_x,
+        }
+    }
+
+    /// Non-negative Wayland layer-surface left margin (`Anchor::TOP | Anchor::LEFT`)
+    /// tracking `springs.pos_x` so the compact SHM surface glides cleanly across the top bezel
+    /// while leaving the vacated screen area 100% outside the surface (true click-through).
+    pub fn surface_left_margin(&self) -> i32 {
+        let max_margin = (self.output_width - self.canvas_width as f32).max(0.0);
+        (self.springs.pos_x.current - self.canvas_width as f32 * 0.5)
+            .clamp(0.0, max_margin)
+            .round() as i32
+    }
+
+    /// Move the bar horizontally to `pos`, adding subtle eye inertia glance toward travel direction.
+    pub fn set_dock_pos(&mut self, pos: BarHorizontalPos) -> BarHorizontalPos {
+        let prev_x = self.springs.pos_x.current;
+        self.dock_pos = pos;
+        if matches!(pos, BarHorizontalPos::Left | BarHorizontalPos::Right) {
+            self.last_dodge_side = pos;
+        }
+        self.sync_spring_targets();
+        let dx = self.springs.pos_x.target - prev_x;
+        if dx.abs() > 8.0 {
+            let dir = dx.signum();
+            // Subtle tactile spring momentum + playful eye glance in dodge direction
+            self.springs.pos_x.impulse(dir * 120.0);
+            if self.config.companion.enabled {
+                self.springs.eye_look_x.set_target(dir * 0.92);
+                self.springs.eye_look_y.set_target(0.32);
+                self.trigger_blink(false);
+            }
+        }
+        self.dock_pos
+    }
+
+    /// Smart right-click dodge transition based on `config.geometry.dodge_mode` and pointer position.
+    ///
+    /// - `AwayAndCenter`: from `Center`, dodges away from the clicked half (`Left` or `Right`);
+    ///   from `Left`/`Right`, returns cleanly to `Center`.
+    /// - `Cycle`: cycles deterministically `Center -> Right -> Left -> Center`.
+    pub fn trigger_right_click_dodge(&mut self, pointer_local_x: f32) -> BarHorizontalPos {
+        let next = match self.config.geometry.dodge_mode {
+            DodgeMode::AwayAndCenter => match self.dock_pos {
+                BarHorizontalPos::Center => {
+                    let geom = self.current_geometry();
+                    if pointer_local_x < geom.center_x {
+                        BarHorizontalPos::Right
+                    } else {
+                        BarHorizontalPos::Left
+                    }
+                }
+                BarHorizontalPos::Left | BarHorizontalPos::Right => BarHorizontalPos::Center,
+            },
+            DodgeMode::Cycle => match self.dock_pos {
+                BarHorizontalPos::Center => BarHorizontalPos::Right,
+                BarHorizontalPos::Right => BarHorizontalPos::Left,
+                BarHorizontalPos::Left => BarHorizontalPos::Center,
+            },
+        };
+        self.set_dock_pos(next)
+    }
+
+    /// Execute an explicit IPC/CLI dodge action (`left | right | center | toggle`).
+    pub fn apply_dodge_action(&mut self, action: DodgeAction) -> BarHorizontalPos {
+        let next = match action {
+            DodgeAction::Left => BarHorizontalPos::Left,
+            DodgeAction::Right => BarHorizontalPos::Right,
+            DodgeAction::Center => BarHorizontalPos::Center,
+            DodgeAction::Toggle => match self.dock_pos {
+                BarHorizontalPos::Center => match self.last_dodge_side {
+                    BarHorizontalPos::Left => BarHorizontalPos::Right,
+                    BarHorizontalPos::Right | BarHorizontalPos::Center => BarHorizontalPos::Left,
+                },
+                BarHorizontalPos::Left | BarHorizontalPos::Right => BarHorizontalPos::Center,
+            },
+        };
+        self.set_dock_pos(next)
+    }
+
+    /// Effective horizontal eye look combining cursor gaze with smooth horizontal slide inertia.
+    pub fn effective_eye_look_x(&self) -> f32 {
+        let vel = self.springs.pos_x.velocity;
+        if vel.abs() > 18.0 {
+            let inertia = (vel / 1100.0).clamp(-1.0, 1.0);
+            let blend = (vel.abs() / 600.0).clamp(0.0, 0.85);
+            (self.springs.eye_look_x.current * (1.0 - blend) + inertia * blend).clamp(-1.0, 1.0)
+        } else {
+            self.springs.eye_look_x.current.clamp(-1.0, 1.0)
+        }
+    }
+
     /// Current animated notch silhouette in logical surface coordinates.
     pub fn current_geometry(&self) -> NotchGeometry {
+        let max_w = (self.canvas_width as f32 - 36.0).max(96.0);
+        let width = self.springs.width.current.clamp(96.0, max_w);
+        let max_h = (self.canvas_height as f32 - 12.0).max(22.0);
+        let height = self.springs.height.current.clamp(22.0, max_h);
+        let wing_radius = self.springs.wing_radius.current;
+        let surface_x = self.surface_left_margin() as f32;
+        let min_local_cx = width * 0.5 + wing_radius + 2.0;
+        let max_local_cx =
+            (self.canvas_width as f32 - width * 0.5 - wing_radius - 2.0).max(min_local_cx);
+        let center_x = (self.springs.pos_x.current - surface_x).clamp(min_local_cx, max_local_cx);
+
         NotchGeometry {
-            center_x: self.canvas_width as f32 * 0.5,
-            width: self
-                .springs
-                .width
-                .current
-                .clamp(96.0, self.canvas_width as f32 - 36.0),
-            height: self
-                .springs
-                .height
-                .current
-                .clamp(22.0, self.canvas_height as f32 - 12.0),
+            center_x,
+            width,
+            height,
             corner_radius: self.springs.corner_radius.current,
-            wing_radius: self.springs.wing_radius.current,
+            wing_radius,
         }
     }
 
     /// Compute the adaptive height required by `ExpandedHub` for the currently active tab.
     pub fn compute_expanded_height(&self) -> f32 {
-        let max_allowed = (self.canvas_height as f32 - 18.0).max(160.0);
+        let max_allowed = (self.canvas_height as f32 - 18.0).max(196.0);
         let h = match self.hub_tab {
             HubTab::Controls => {
                 let mut h = 12.0; // top pad
@@ -548,6 +817,11 @@ impl NotchState {
                     h += 44.0;
                 }
 
+                // Native System Tray icons strip (shown whenever SNI tray apps are active)
+                if self.config.modules.tray && !self.tray_items.is_empty() {
+                    h += 32.0;
+                }
+
                 // Footer (Date + Active Window + Battery)
                 h += 28.0 + 10.0;
                 h
@@ -558,24 +832,47 @@ impl NotchState {
                 let rows = self.network.wifi_networks.len().clamp(1, 5) as f32;
                 12.0 + 28.0 + 28.0 + 58.0 + 32.0 + rows * 26.0 + 18.0
             }
+            HubTab::Calendar => {
+                // Header (28) + Tabs (28) + Month/nav header (36) + calendar card
+                // (weekday row 20 + 6 rows * 22) + pad
+                12.0 + 28.0 + 28.0 + 36.0 + 8.0 + 20.0 + 6.0 * 22.0 + 8.0 + 14.0
+            }
+            HubTab::Alerts => {
+                // Header (28) + Tabs (28) + Action bar (28) + up to 4 cards (46 each) + pad
+                let rows = self
+                    .notification_history
+                    .len()
+                    .saturating_sub(self.notif_history_page * HISTORY_PAGE_SIZE)
+                    .clamp(1, HISTORY_PAGE_SIZE) as f32;
+                12.0 + 28.0 + 28.0 + 28.0 + rows * 46.0 + 14.0
+            }
             HubTab::Settings => {
-                // Header (28) + Tabs (28) + Themes (42) + Swatches + Hue + Opacity (84)
-                // + Motion preset (30) + Wallpaper picker (94) + pad
-                12.0 + 28.0 + 28.0 + 42.0 + 82.0 + 32.0 + 96.0 + 16.0
+                // Header (28) + Tabs (28) + Themes (42) + Swatches + Hue + Opacity (82)
+                // + Motion (28) + Monitor + Eyes (28) + Wallpaper picker (96) + pad
+                12.0 + 28.0 + 28.0 + 42.0 + 82.0 + 28.0 + 30.0 + 96.0 + 16.0
             }
         };
 
         h.clamp(196.0, max_allowed)
     }
 
-    /// Compute dynamic compact width taking active contextual pills into account.
+    /// Compute dynamic compact width taking active contextual pills, cartoon eyes,
+    /// far-left RAM / far-right CPU edge bars, tray icons, audio equalizer, and question pill into account.
     pub fn compute_compact_width(&self) -> f32 {
-        let base = self.config.geometry.compact_width as f32;
+        let min_base = if self.config.companion.enabled {
+            304.0
+        } else {
+            0.0
+        };
+        let base = (self.config.geometry.compact_width as f32).max(min_base);
         let mut extra = 0.0_f32;
+        if self.config.modules.telemetry {
+            extra += 18.0;
+        }
         if self.config.modules.workspaces && self.workspaces.len() > 5 {
             extra += ((self.workspaces.len().min(9) - 5) as f32) * 14.0;
         }
-        if self.config.modules.media && self.media.active {
+        if self.show_compact_equalizer() {
             extra += 26.0;
         }
         if self.audio_available && (self.audio_muted || self.audio_mic_muted) {
@@ -590,12 +887,31 @@ impl NotchState {
         if self.dnd {
             extra += 20.0;
         }
+        if self.unread_notification_count() > 0 {
+            extra += 24.0;
+        }
+        if self.config.modules.tray && !self.tray_items.is_empty() {
+            let shown = self.tray_items.len().min(3) as f32;
+            extra += shown * 19.0 + 4.0;
+        }
+        if self.config.companion.enabled {
+            if let Some(ref q) = self.companion_question {
+                let q_w = ((q.chars().count() as f32) * 6.4 + 26.0).clamp(110.0, 210.0);
+                extra += q_w;
+            }
+        }
         let hover_boost = if matches!(self.mode, NotchMode::Idle) && self.pointer_inside {
-            14.0
+            12.0
         } else {
             0.0
         };
-        (base + extra + hover_boost).min(self.canvas_width as f32 - 56.0)
+        (base + extra + hover_boost).min(self.canvas_width as f32 - 44.0)
+    }
+
+    /// Whether the equalizer bars should be displayed in the compact idle notch.
+    pub fn show_compact_equalizer(&self) -> bool {
+        (self.config.modules.audio_visualizer && self.audio_spectrum_active)
+            || (self.config.modules.media && self.media.active)
     }
 
     pub fn show_low_battery_pill(&self) -> bool {
@@ -626,27 +942,47 @@ impl NotchState {
                 (a.corner_radius + 4.0).min(26.0),
                 a.wing_radius,
             ),
-            NotchMode::Notification => (
-                g.notification_width as f32,
-                g.notification_height as f32,
-                (a.corner_radius + 2.0).min(24.0),
-                a.wing_radius,
-            ),
-            NotchMode::TransientOsd(_) => (
-                g.osd_width as f32,
-                g.osd_height as f32,
-                a.corner_radius.min(g.osd_height as f32 * 0.5),
-                a.wing_radius,
-            ),
+            NotchMode::Notification => {
+                let extra_h = if self.config.companion.enabled {
+                    18.0
+                } else {
+                    0.0
+                };
+                (
+                    g.notification_width as f32,
+                    g.notification_height as f32 + extra_h,
+                    (a.corner_radius + 2.0).min(24.0),
+                    a.wing_radius,
+                )
+            }
+            NotchMode::TransientOsd(_) => {
+                let extra_h = if self.config.companion.enabled {
+                    14.0
+                } else {
+                    0.0
+                };
+                let h = g.osd_height as f32 + extra_h;
+                (
+                    g.osd_width as f32,
+                    h,
+                    a.corner_radius.min(h * 0.5),
+                    a.wing_radius,
+                )
+            }
         };
 
+        let tx = self.compute_target_screen_x(tw, twing);
         self.springs.width.set_target(tw);
         self.springs.height.set_target(th);
+        self.springs.pos_x.set_target(tx);
         self.springs.corner_radius.set_target(tr);
         self.springs.wing_radius.set_target(twing);
         self.springs
             .hover
             .set_target(if self.pointer_inside { 1.0 } else { 0.0 });
+        self.springs
+            .eye_sleepy
+            .set_target(if self.dnd { 1.0 } else { 0.0 });
 
         self.springs
             .compact_opacity
@@ -680,6 +1016,9 @@ impl NotchState {
 
     /// Switch the active Expanded Hub tab with smooth height morphing.
     pub fn set_hub_tab(&mut self, tab: HubTab) {
+        if tab == HubTab::Alerts {
+            self.mark_notifications_read();
+        }
         if self.hub_tab != tab {
             self.hub_tab = tab;
             self.drag_target = None;
@@ -720,8 +1059,12 @@ impl NotchState {
     }
 
     /// Enqueue or immediately present a desktop notification.
+    ///
+    /// Every notification is recorded into `notification_history` (even while DND is active).
+    /// Returns `false` when the popup was suppressed by DND (history still updated).
     pub fn push_notification(&mut self, item: NotificationItem) -> bool {
-        if self.dnd && item.urgency != crate::event::NotificationUrgency::Critical {
+        self.record_history(&item);
+        if self.dnd && item.urgency != NotificationUrgency::Critical {
             return false;
         }
         let dur = self.resolve_notification_timeout(&item);
@@ -755,6 +1098,10 @@ impl NotchState {
             self.mode = NotchMode::Notification;
             self.springs.height.impulse(42.0);
         }
+        if self.config.companion.enabled {
+            self.springs.eye_curious.set_target(0.65);
+            self.trigger_blink(false);
+        }
         self.sync_spring_targets();
         true
     }
@@ -774,9 +1121,14 @@ impl NotchState {
             if matches!(self.mode, NotchMode::Notification) {
                 self.sync_spring_targets();
             }
-        } else if matches!(self.mode, NotchMode::Notification) {
-            self.mode = NotchMode::Idle;
-            self.sync_spring_targets();
+        } else {
+            if self.companion_question.is_none() {
+                self.springs.eye_curious.set_target(0.0);
+            }
+            if matches!(self.mode, NotchMode::Notification) {
+                self.mode = NotchMode::Idle;
+                self.sync_spring_targets();
+            }
         }
         Some(dismissed.id)
     }
@@ -793,6 +1145,118 @@ impl NotchState {
         let before = self.notification_queue.len();
         self.notification_queue.retain(|n| n.id != id);
         before != self.notification_queue.len()
+    }
+
+    /// Insert (or update in place by `id`) a notification into the bounded history.
+    fn record_history(&mut self, item: &NotificationItem) {
+        let viewing_alerts =
+            matches!(self.mode, NotchMode::ExpandedHub) && self.hub_tab == HubTab::Alerts;
+        let entry = NotificationHistoryEntry {
+            id: item.id,
+            app_name: item.app_name.clone(),
+            summary: item.summary.clone(),
+            body: item.body.clone(),
+            urgency: item.urgency,
+            timestamp: Local::now().format("%H:%M").to_string(),
+            unread: !viewing_alerts,
+        };
+        if let Some(pos) = self
+            .notification_history
+            .iter()
+            .position(|e| e.id == item.id)
+        {
+            self.notification_history.remove(pos);
+        }
+        self.notification_history.push_front(entry);
+        let cap = self.config.notifications.max_history.max(1);
+        self.notification_history.truncate(cap);
+        self.clamp_history_page();
+    }
+
+    /// Number of history entries not yet seen in the `Alerts` tab.
+    pub fn unread_notification_count(&self) -> usize {
+        self.notification_history
+            .iter()
+            .filter(|e| e.unread)
+            .count()
+    }
+
+    /// Mark all history entries as read.
+    pub fn mark_notifications_read(&mut self) {
+        for e in &mut self.notification_history {
+            e.unread = false;
+        }
+    }
+
+    /// Remove a single history entry by its global index.
+    pub fn remove_history_item(&mut self, index: usize) -> bool {
+        let removed = self.notification_history.remove(index).is_some();
+        self.clamp_history_page();
+        if removed {
+            self.sync_spring_targets();
+        }
+        removed
+    }
+
+    /// Clear the entire notification history.
+    pub fn clear_notification_history(&mut self) {
+        self.notification_history.clear();
+        self.notif_history_page = 0;
+        self.sync_spring_targets();
+    }
+
+    /// Total number of history pages (always at least 1).
+    pub fn history_page_count(&self) -> usize {
+        self.notification_history
+            .len()
+            .div_ceil(HISTORY_PAGE_SIZE)
+            .max(1)
+    }
+
+    pub fn history_prev_page(&mut self) {
+        if self.notif_history_page > 0 {
+            self.notif_history_page -= 1;
+            self.sync_spring_targets();
+        }
+    }
+
+    pub fn history_next_page(&mut self) {
+        if self.notif_history_page + 1 < self.history_page_count() {
+            self.notif_history_page += 1;
+            self.sync_spring_targets();
+        }
+    }
+
+    fn clamp_history_page(&mut self) {
+        let max_page = self.history_page_count() - 1;
+        self.notif_history_page = self.notif_history_page.min(max_page);
+    }
+
+    /// Navigate the calendar one month back.
+    pub fn calendar_prev_month(&mut self) {
+        if self.calendar_month <= 1 {
+            self.calendar_month = 12;
+            self.calendar_year -= 1;
+        } else {
+            self.calendar_month -= 1;
+        }
+    }
+
+    /// Navigate the calendar one month forward.
+    pub fn calendar_next_month(&mut self) {
+        if self.calendar_month >= 12 {
+            self.calendar_month = 1;
+            self.calendar_year += 1;
+        } else {
+            self.calendar_month += 1;
+        }
+    }
+
+    /// Jump the calendar back to the current month.
+    pub fn calendar_reset_today(&mut self) {
+        let today = Local::now().date_naive();
+        self.calendar_year = today.year();
+        self.calendar_month = today.month();
     }
 
     fn resolve_notification_timeout(&self, item: &NotificationItem) -> Option<Duration> {
@@ -821,9 +1285,190 @@ impl NotchState {
         (1.0 - elapsed / total_secs).clamp(0.0, 1.0)
     }
 
-    /// Whether the miniature media equalizer is actively animating in the current frame.
+    /// Fast zero-dep xorshift64 PRNG for organic blink & question intervals.
+    pub fn next_rand_u64(&mut self) -> u64 {
+        let mut x = self.rng_state.max(1);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    /// Update telemetry snapshot and glide the far-left RAM / far-right CPU edge meter springs.
+    pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
+        self.telemetry = snapshot;
+        self.sync_telemetry_springs();
+    }
+
+    /// Sync RAM and CPU edge meter spring targets from the current `telemetry` snapshot.
+    pub fn sync_telemetry_springs(&mut self) {
+        self.springs
+            .ram_level
+            .set_target((self.telemetry.ram_percent / 100.0).clamp(0.0, 1.0));
+        self.springs
+            .cpu_level
+            .set_target((self.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0));
+    }
+
+    /// Update cartoon companion eye gaze target (`norm_x` in `-1..=1`, `norm_y` in `0..=1`).
+    pub fn set_eye_look(&mut self, norm_x: f32, norm_y: f32) {
+        self.springs.eye_look_x.set_target(norm_x.clamp(-1.0, 1.0));
+        self.springs.eye_look_y.set_target(norm_y.clamp(0.0, 1.0));
+    }
+
+    /// Start a crisp natural eyelid blink (`double = true` for a playful double-blink).
+    pub fn trigger_blink(&mut self, double: bool) {
+        if !self.config.companion.enabled || !self.config.companion.blink {
+            return;
+        }
+        self.blink_phase = Some(0.0);
+        self.blink_remaining = if double { 2 } else { 1 };
+    }
+
+    /// Current eyelid closure amount in `0.0` (fully open) .. `1.0` (fully shut).
+    pub fn blink_amount(&self) -> f32 {
+        let Some(p) = self.blink_phase else {
+            return 0.0;
+        };
+        // Fast shut, slightly gentler open — feels lively and organic!
+        let p = p.clamp(0.0, 1.0);
+        if p < 0.42 {
+            let t = p / 0.42;
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            let t = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
+            let inv = 1.0 - t;
+            inv * inv * (3.0 - 2.0 * inv)
+        }
+    }
+
+    /// Interactive poke on the persistent cat eyes:
+    /// - In `Idle`: asks a short curious Turkish question + double-blink + head-tilt.
+    /// - In `ExpandedHub` / other modes: playful double-blink + toggles curious head-tilt!
+    pub fn poke_companion(&mut self) -> bool {
+        if !self.config.companion.enabled {
+            return false;
+        }
+        if matches!(self.mode, NotchMode::Idle) {
+            return self.ask_companion_question(true);
+        }
+        let next_curious = if self.springs.eye_curious.target > 0.4 {
+            0.0
+        } else {
+            1.0
+        };
+        self.springs.eye_curious.set_target(next_curious);
+        self.trigger_blink(true);
+        true
+    }
+
+    /// Trigger a short curious Turkish question beside the shadow-cat eyes (only when idle & not DND).
+    pub fn ask_companion_question(&mut self, force: bool) -> bool {
+        if !self.config.companion.enabled {
+            return false;
+        }
+        if !force
+            && (!self.config.companion.ask_questions
+                || self.dnd
+                || !matches!(self.mode, NotchMode::Idle))
+        {
+            return false;
+        }
+        let q = self.pick_companion_question();
+        self.companion_question = Some(q);
+        self.springs.eye_curious.set_target(1.0);
+        self.trigger_blink(force);
+        self.sync_spring_targets();
+        true
+    }
+
+    /// Dismiss any active companion question and relax the curious brow expression.
+    pub fn dismiss_companion_question(&mut self) -> bool {
+        if self.companion_question.take().is_some() {
+            self.springs.eye_curious.set_target(0.0);
+            self.sync_spring_targets();
+            return true;
+        }
+        false
+    }
+
+    fn pick_companion_question(&mut self) -> String {
+        let hour = Local::now().hour();
+        if self.telemetry.cpu_percent >= 72.0 {
+            return "CPU alev aldı, ne derliyoruz?".into();
+        }
+        if self.telemetry.ram_percent >= 78.0 {
+            return "RAM doldu, sekme mi kapatsak?".into();
+        }
+        if self.show_low_battery_pill() {
+            return "Pil azaldı, şarja takalım mı?".into();
+        }
+        if (0..=4).contains(&hour) && self.next_rand_u64().is_multiple_of(3) {
+            return "Gece mesaisi mi, biraz uyusak mı?".into();
+        }
+        if (self.media.playing || self.audio_spectrum_active)
+            && self.next_rand_u64().is_multiple_of(3)
+        {
+            return "Bu parça iyiymiş, keyifler nasıl?".into();
+        }
+        const POOL: &[&str] = &[
+            "Bugün ne inşa ediyoruz?",
+            "Bir mola zamanı mı?",
+            "Su içtin mi?",
+            "Kodlar yolunda mı?",
+            "Yeni bir fikir mi var?",
+            "Sırada ne var?",
+            "Bir şeye göz mü atayım?",
+        ];
+        let idx = self.companion_question_idx % POOL.len();
+        self.companion_question_idx = self.companion_question_idx.wrapping_add(1);
+        POOL[idx].to_string()
+    }
+
+    /// Apply real 5-band audio spectrum levels from the PipeWire/PulseAudio monitor.
+    pub fn update_audio_spectrum(&mut self, bands: [f32; 5], active: bool) {
+        let was_active = self.audio_spectrum_active;
+        self.audio_spectrum_active = active;
+        for (sp, &lvl) in self.springs.eq_bars.iter_mut().zip(bands.iter()) {
+            sp.set_target(lvl.clamp(0.0, 1.0));
+        }
+        if was_active != active {
+            self.sync_spring_targets();
+        }
+    }
+
+    /// Resolved 5-band equalizer levels `[0.0..=1.0]` — prefers real audio spectrum when live,
+    /// falling back gracefully to smooth MPRIS wave if `parec`/`pw-record` is unavailable.
+    pub fn eq_bar_levels(&self) -> [f32; 5] {
+        if self.config.modules.audio_visualizer
+            && (self.audio_spectrum_active || self.springs.eq_bars.iter().any(|s| s.current > 0.02))
+        {
+            return [
+                self.springs.eq_bars[0].unit_clamped(),
+                self.springs.eq_bars[1].unit_clamped(),
+                self.springs.eq_bars[2].unit_clamped(),
+                self.springs.eq_bars[3].unit_clamped(),
+                self.springs.eq_bars[4].unit_clamped(),
+            ];
+        }
+        if self.media.playing {
+            let offsets = [0.0_f32, 1.4, 2.7, 4.0, 5.1];
+            let mut out = [0.0_f32; 5];
+            for (i, &off) in offsets.iter().enumerate() {
+                out[i] = ((self.equalizer_phase + off).sin() * 0.5 + 0.5).powf(0.85);
+            }
+            out
+        } else {
+            [0.14, 0.28, 0.42, 0.24, 0.14]
+        }
+    }
+
+    /// Whether the fallback sine equalizer needs continuous animation frames.
+    /// When real PCM audio spectrum is active, `eq_bars` springs handle motion reactively.
     pub fn equalizer_is_animating(&self) -> bool {
-        self.config.modules.media
+        !self.audio_spectrum_active
+            && self.config.modules.media
             && self.config.modules.media_equalizer_animate
             && self.media.active
             && self.media.playing
@@ -834,6 +1479,22 @@ impl NotchState {
     /// Advance springs and any active visual animations. Returns `true` if another frame is needed.
     pub fn tick_animations(&mut self, dt: f32) -> bool {
         let mut active = self.springs.advance(dt);
+        if let Some(p) = self.blink_phase {
+            let next = p + dt / 0.165;
+            if next >= 1.0 {
+                if self.blink_remaining > 1 {
+                    self.blink_remaining -= 1;
+                    self.blink_phase = Some(0.0);
+                    active = true;
+                } else {
+                    self.blink_remaining = 0;
+                    self.blink_phase = None;
+                }
+            } else {
+                self.blink_phase = Some(next);
+                active = true;
+            }
+        }
         if self.equalizer_is_animating() {
             self.equalizer_phase = (self.equalizer_phase + dt * 5.2) % std::f32::consts::TAU;
             active = true;
@@ -847,10 +1508,11 @@ impl NotchState {
         active
     }
 
-    /// Returns `true` ONLY while a spring or active media/notification indicator requires frames.
+    /// Returns `true` ONLY while a spring, blink, or active indicator requires frames.
     /// When `false`, BarCrab stops requesting `wl_surface.frame` callbacks (0.0% idle CPU).
     pub fn needs_animation_frame(&self) -> bool {
         self.springs.is_moving()
+            || self.blink_phase.is_some()
             || self.equalizer_is_animating()
             || (matches!(self.mode, NotchMode::Notification)
                 && self.notification_duration.is_some()
@@ -886,5 +1548,126 @@ fn osd_normalized_value(osd: &OsdKind) -> f32 {
                 (*level as f32 / *max as f32).clamp(0.0, 1.0)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle(state: &mut NotchState) {
+        for _ in 0..360 {
+            if !state.tick_animations(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn dodge_away_and_center_moves_away_from_clicked_half() {
+        let mut cfg = Config::default();
+        cfg.geometry.dodge_mode = DodgeMode::AwayAndCenter;
+        let mut st = NotchState::new(cfg);
+        st.set_output_width(1920, true);
+        settle(&mut st);
+
+        assert_eq!(st.dock_pos, BarHorizontalPos::Center);
+        let center_x = st.current_geometry().center_x;
+
+        // Right-clicking left half -> dodges Right!
+        assert_eq!(
+            st.trigger_right_click_dodge(center_x - 40.0),
+            BarHorizontalPos::Right
+        );
+        // Inertia glance turns right immediately while sliding
+        assert!(st.effective_eye_look_x() > 0.0);
+        settle(&mut st);
+        assert!(st.springs.pos_x.current > 1500.0);
+
+        // Right-clicking while Right -> returns to Center!
+        assert_eq!(
+            st.trigger_right_click_dodge(100.0),
+            BarHorizontalPos::Center
+        );
+        settle(&mut st);
+        assert!((st.springs.pos_x.current - 960.0).abs() < 1.0);
+
+        // Right-clicking right half -> dodges Left!
+        let center_x = st.current_geometry().center_x;
+        assert_eq!(
+            st.trigger_right_click_dodge(center_x + 40.0),
+            BarHorizontalPos::Left
+        );
+        assert!(st.effective_eye_look_x() < 0.0);
+        settle(&mut st);
+        assert!(st.springs.pos_x.current < 400.0);
+    }
+
+    #[test]
+    fn dodge_cycle_mode_cycles_center_right_left_center() {
+        let mut cfg = Config::default();
+        cfg.geometry.dodge_mode = DodgeMode::Cycle;
+        let mut st = NotchState::new(cfg);
+        st.set_output_width(2560, true);
+        settle(&mut st);
+
+        assert_eq!(st.trigger_right_click_dodge(0.0), BarHorizontalPos::Right);
+        assert_eq!(st.trigger_right_click_dodge(0.0), BarHorizontalPos::Left);
+        assert_eq!(st.trigger_right_click_dodge(0.0), BarHorizontalPos::Center);
+    }
+
+    #[test]
+    fn dodge_clamps_expanded_hub_and_keeps_center_click_through() {
+        let mut cfg = Config::default();
+        cfg.geometry.dodge_edge_padding = 20;
+        let mut st = NotchState::new(cfg);
+        st.set_output_width(1920, true);
+        settle(&mut st);
+
+        // Dodge to Right and settle
+        st.apply_dodge_action(DodgeAction::Right);
+        settle(&mut st);
+
+        let margin_r = st.surface_left_margin();
+        let geom_r = st.current_geometry();
+        let rects_r = geom_r.input_rects();
+
+        // Top-center of 1920p screen (x = 960) MUST be completely outside the surface + input rects!
+        assert!(
+            margin_r > 1200,
+            "Right-dodged surface margin {margin_r} should vacate screen center"
+        );
+        let screen_body_left = margin_r + rects_r[0].x;
+        let screen_body_right = screen_body_left + rects_r[0].width;
+        assert!(screen_body_left > 1400, "Center area must be click-through");
+        assert!(
+            screen_body_right <= 1920 - 18,
+            "Must respect dodge_edge_padding on right edge"
+        );
+
+        // Opening ExpandedHub while dodged Right must stay strictly inside [0..1920]!
+        st.set_mode(NotchMode::ExpandedHub);
+        settle(&mut st);
+        let margin_hub = st.surface_left_margin();
+        let geom_hub = st.current_geometry();
+        let hub_screen_right = margin_hub as f32 + geom_hub.right() + geom_hub.wing_radius;
+        assert!(
+            hub_screen_right <= 1920.0 - 18.0,
+            "ExpandedHub right edge {hub_screen_right} overflowed screen!"
+        );
+
+        // Dodge to Left and check ExpandedHub never clips left edge
+        st.apply_dodge_action(DodgeAction::Left);
+        settle(&mut st);
+        let margin_l = st.surface_left_margin();
+        let geom_l = st.current_geometry();
+        assert_eq!(margin_l, 0);
+        let hub_screen_left = margin_l as f32 + geom_l.left() - geom_l.wing_radius;
+        assert!(
+            hub_screen_left >= 18.0,
+            "ExpandedHub left edge {hub_screen_left} clipped off left edge!"
+        );
+        // Center x=960 is completely outside left-docked surface (canvas_width < 600)
+        assert!((margin_l as u32 + st.canvas_width) < 960);
     }
 }

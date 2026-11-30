@@ -24,7 +24,7 @@ impl NiriBackend {
             return None;
         }
         let path = PathBuf::from(sock);
-        if path.exists() {
+        if path.exists() && UnixStream::connect(&path).is_ok() {
             Some(Self { socket_path: path })
         } else {
             None

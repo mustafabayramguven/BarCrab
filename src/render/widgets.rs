@@ -3,11 +3,12 @@
 #![allow(clippy::too_many_arguments)]
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
-    PixmapMut, Point, SpreadMode, Stroke, Transform,
+    Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
+    PathBuilder, PixmapMut, PixmapPaint, PixmapRef, Point, SpreadMode, Stroke, Transform,
 };
 
 use crate::config::with_alpha;
+use crate::event::TrayIconRgba;
 use crate::render::notch::build_rounded_rect;
 
 /// Fill a rounded rectangle with optional clip mask.
@@ -180,7 +181,10 @@ pub fn draw_slider(
     } else {
         track_h * 0.72
     };
-    let thumb_x = (x + w * val).clamp(x + thumb_r, x + w - thumb_r);
+    let pad = thumb_r.min((w * 0.5).max(0.0));
+    let lo = x + pad;
+    let hi = (x + w - pad).max(lo);
+    let thumb_x = (x + w * val).clamp(lo, hi);
     if highlighted {
         fill_circle(
             pixmap,
@@ -249,33 +253,26 @@ pub fn draw_discrete_blocks(
     }
 }
 
-/// Draw 3 mini animated equalizer bars smoothly dancing according to `phase`.
+/// Draw 5 crisp real-time audio-reactive equalizer bars driven by `levels` (`0.0..=1.0`).
 pub fn draw_equalizer(
     pixmap: &mut PixmapMut<'_>,
     x: f32,
     cy: f32,
-    phase: f32,
-    playing: bool,
+    levels: [f32; 5],
     color: Color,
     scale: f32,
     clip: Option<&Mask>,
 ) {
-    let bar_w = 2.4;
-    let gap = 2.2;
-    let max_h = 11.0;
-    let min_h = 3.2;
-    let offsets = [0.0_f32, 2.1, 4.0];
+    let bar_w = 2.1;
+    let gap = 1.7;
+    let max_h = 12.5;
+    let min_h = 2.6;
 
-    for (i, &off) in offsets.iter().enumerate() {
-        let h = if playing {
-            let wave = ((phase + off).sin() * 0.5 + 0.5).powf(0.85);
-            min_h + wave * (max_h - min_h)
-        } else {
-            min_h + if i == 1 { 2.5 } else { 0.8 }
-        };
+    for (i, &lvl) in levels.iter().enumerate() {
+        let h = min_h + lvl.clamp(0.0, 1.0) * (max_h - min_h);
         let bx = x + i as f32 * (bar_w + gap);
         let by = cy - h * 0.5;
-        fill_rounded_rect(pixmap, bx, by, bar_w, h, 1.2, color, scale, clip);
+        fill_rounded_rect(pixmap, bx, by, bar_w, h, 1.05, color, scale, clip);
     }
 }
 
@@ -1100,7 +1097,10 @@ pub fn draw_hue_bar(
     } else {
         track_h * 0.75
     };
-    let thumb_x = (x + w * hue.clamp(0.0, 1.0)).clamp(x + thumb_r, x + w - thumb_r);
+    let pad = thumb_r.min((w * 0.5).max(0.0));
+    let lo = x + pad;
+    let hi = (x + w - pad).max(lo);
+    let thumb_x = (x + w * hue.clamp(0.0, 1.0)).clamp(lo, hi);
     fill_circle(
         pixmap,
         thumb_x,
@@ -1119,4 +1119,223 @@ pub fn lighten(c: Color, amount: f32) -> Color {
     let g = (c.green() + (1.0 - c.green()) * amount).clamp(0.0, 1.0);
     let b = (c.blue() + (1.0 - c.blue()) * amount).clamp(0.0, 1.0);
     Color::from_rgba(r, g, b, c.alpha()).unwrap_or(c)
+}
+
+fn stroke_polyline(
+    pixmap: &mut PixmapMut<'_>,
+    segments: &[&[(f32, f32)]],
+    width: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if color.alpha() <= 0.002 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    for seg in segments {
+        let Some((&(x0, y0), rest)) = seg.split_first() else {
+            continue;
+        };
+        pb.move_to(x0, y0);
+        for &(x, y) in rest {
+            pb.line_to(x, y);
+        }
+    }
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(color);
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        Transform::from_scale(scale, scale),
+        clip,
+    );
+}
+
+/// Crisp vector chevron (`left = true` → `‹`, otherwise `›`) centered at `(cx, cy)`.
+pub fn draw_icon_chevron(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    left: bool,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let h = size * 0.5;
+    let w = size * 0.28;
+    let (tip_x, tail_x) = if left {
+        (cx - w, cx + w)
+    } else {
+        (cx + w, cx - w)
+    };
+    stroke_polyline(
+        pixmap,
+        &[&[(tail_x, cy - h), (tip_x, cy), (tail_x, cy + h)]],
+        1.6,
+        color,
+        scale,
+        clip,
+    );
+}
+
+/// Crisp vector close cross (`×`) centered at `(cx, cy)`.
+pub fn draw_icon_close(
+    pixmap: &mut PixmapMut<'_>,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let r = size * 0.5;
+    stroke_polyline(
+        pixmap,
+        &[
+            &[(cx - r, cy - r), (cx + r, cy + r)],
+            &[(cx + r, cy - r), (cx - r, cy + r)],
+        ],
+        1.4,
+        color,
+        scale,
+        clip,
+    );
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::from_rgba(
+        a.red() + (b.red() - a.red()) * t,
+        a.green() + (b.green() - a.green()) * t,
+        a.blue() + (b.blue() - a.blue()) * t,
+        a.alpha() + (b.alpha() - a.alpha()) * t,
+    )
+    .unwrap_or(a)
+}
+
+/// Map a system load percentage (`0..=100`) to a restrained monochrome-first bar fill color.
+///
+/// - Calm (`0–55%`): Clean theme accent (Platinum white in Obsidian — zero rainbow clutter).
+/// - Moderate (`55–80%`): Smoothly warms toward refined amber.
+/// - Heavy (`80–100%`): Smoothly transitions toward crisp coral-crimson.
+pub fn meter_load_color(load_percent: f32, base_accent: Color) -> Color {
+    let p = load_percent.clamp(0.0, 100.0);
+    let amber = Color::from_rgba8(240, 184, 76, 255);
+    let crimson = Color::from_rgba8(240, 96, 106, 255);
+    if p <= 55.0 {
+        base_accent
+    } else if p <= 80.0 {
+        lerp_color(base_accent, amber, (p - 55.0) / 25.0)
+    } else {
+        lerp_color(amber, crimson, (p - 80.0) / 20.0)
+    }
+}
+
+/// Draw a sleek vertical rounded capsule telemetry bar (used at far left for RAM and far right for CPU).
+pub fn draw_edge_meter_bar(
+    pixmap: &mut PixmapMut<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    level: f32,
+    percent: f32,
+    base_accent: Color,
+    hovered: bool,
+    alpha: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if alpha <= 0.01 || w <= 0.5 || h <= 1.0 {
+        return;
+    }
+    let radius = w * 0.5;
+    let track_alpha = if hovered { 0.22 } else { 0.13 };
+    let border_alpha = if hovered { 0.26 } else { 0.10 };
+    fill_rounded_rect(
+        pixmap,
+        x,
+        y,
+        w,
+        h,
+        radius,
+        with_alpha(Color::WHITE, track_alpha * alpha),
+        scale,
+        clip,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        x + 0.3,
+        y + 0.3,
+        w - 0.6,
+        h - 0.6,
+        radius,
+        0.65,
+        with_alpha(Color::WHITE, border_alpha * alpha),
+        scale,
+        clip,
+    );
+
+    let lvl = level.clamp(0.0, 1.0);
+    if lvl > 0.004 {
+        let fill_h = (h * lvl).max(w).min(h);
+        let fill_y = y + h - fill_h;
+        let col = meter_load_color(percent, base_accent);
+        fill_rounded_rect(
+            pixmap,
+            x,
+            fill_y,
+            w,
+            fill_h,
+            radius,
+            with_alpha(col, if hovered { 1.0 } else { 0.94 } * alpha),
+            scale,
+            clip,
+        );
+    }
+}
+
+pub use crate::eyes::draw_cat_eyes;
+
+/// Draw a compact premultiplied RGBA system tray icon scaled cleanly into `(x, y, size, size)`.
+pub fn draw_tray_icon_rgba(
+    pixmap: &mut PixmapMut<'_>,
+    icon: &TrayIconRgba,
+    x: f32,
+    y: f32,
+    size: f32,
+    opacity: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if opacity <= 0.01 || icon.width == 0 || icon.height == 0 {
+        return;
+    }
+    let Some(src) = PixmapRef::from_bytes(&icon.pixels, icon.width, icon.height) else {
+        return;
+    };
+    let sx = (size / icon.width as f32) * scale;
+    let sy = (size / icon.height as f32) * scale;
+    let transform = Transform::from_scale(sx, sy).post_translate(x * scale, y * scale);
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(0, 0, src, &paint, transform, clip);
 }

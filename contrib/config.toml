@@ -24,8 +24,8 @@ corner_radius = 18.0
 wing_radius = 14.0
 
 [geometry]
-# Compact idle notch dimensions
-compact_width = 244
+# Compact idle notch dimensions (roomy center stage for cartoon eyes + edge RAM/CPU bars)
+compact_width = 286
 compact_height = 32
 # Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
 expanded_width = 456
@@ -47,6 +47,10 @@ hover_opens_hub = true
 hover_open_delay_ms = 240
 # Grace delay before collapsing hub after pointer leaves
 hub_close_delay_ms = 360
+# Right-click horizontal dodge behavior: "away_and_center" or "cycle"
+dodge_mode = "away_and_center"
+# Horizontal inset from screen edge when dodged to Left or Right (logical px)
+dodge_edge_padding = 20
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -59,6 +63,7 @@ preset = "snappy"
 enabled = true
 default_timeout_ms = 4500
 max_body_lines = 2
+max_history = 30
 dnd_on_startup = false
 urgency_low = "#7B8494FF"
 urgency_normal = "#E2E7F0FF"
@@ -94,15 +99,27 @@ current = ""
 # Example: "swww img {path} --transition-type grow"
 command = ""
 
+[companion]
+# Minimalist pure-white shadow-cat eyes persistent across Idle, Expanded Hub, Notifications & OSD
+enabled = true
+track_cursor = true
+blink = true
+ask_questions = true
+question_interval_secs = 75
+
 [modules]
 workspaces = true
+# Minimum numbered workspace pills shown on Hyprland (0 = only currently existing workspaces)
+min_workspaces = 5
 clock = true
 clock_format = "%H:%M"
 date_format = "%a, %b %d"
 media = true
 media_equalizer_animate = true
 audio = true
+audio_visualizer = true
 audio_step = 5
+tray = true
 network = true
 battery = true
 low_battery_threshold = 20

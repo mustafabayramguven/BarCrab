@@ -53,6 +53,8 @@ impl IntRect {
 
     /// Clamp rectangle to `(0..max_w, 0..max_h)`.
     pub fn clamp(self, max_w: i32, max_h: i32) -> Self {
+        let max_w = max_w.max(0);
+        let max_h = max_h.max(0);
         let x1 = self.x.clamp(0, max_w);
         let y1 = self.y.clamp(0, max_h);
         let x2 = (self.x + self.width).clamp(x1, max_w);
@@ -108,9 +110,10 @@ impl NotchGeometry {
     pub fn clamped_radii(&self) -> (f32, f32) {
         let h = self.height.max(12.0);
         let w = self.width.max(32.0);
-        let r = self.corner_radius.clamp(4.0, (h * 0.52).min(w * 0.45));
+        let max_r = (h * 0.52).min(w * 0.45).max(4.0);
+        let r = self.corner_radius.clamp(4.0, max_r);
         // Keep wing <= h - r so the vertical wall between wing end and corner start never inverts.
-        let max_wing = (h - r).max(4.0).min(h * 0.46);
+        let max_wing = (h - r).min(h * 0.46).max(4.0);
         let wing = self.wing_radius.clamp(4.0, max_wing);
         (r, wing)
     }
@@ -118,7 +121,7 @@ impl NotchGeometry {
     /// Compute the logical bounding box of the rendered notch including wings and outer soft shadow.
     pub fn logical_paint_bounds(&self) -> IntRect {
         let (_, wing) = self.clamped_radii();
-        let shadow_pad = 10.0;
+        let shadow_pad = 12.0;
         let x1 = (self.left() - wing - shadow_pad).floor() as i32;
         let x2 = (self.right() + wing + shadow_pad).ceil() as i32;
         let y2 = (self.height + shadow_pad + 2.0).ceil() as i32;
@@ -391,7 +394,7 @@ pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5).max(0.0));
     let k = 1.0 - 0.552_284_8;
 
     let mut pb = PathBuilder::new();

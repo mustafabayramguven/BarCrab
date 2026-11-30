@@ -130,6 +130,52 @@ pub struct NetworkState {
     pub wifi_networks: Vec<WifiNetwork>,
 }
 
+/// Compact premultiplied RGBA icon raster stored for a system tray app (`<= 24x24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayIconRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Active `org.kde.StatusNotifierItem` entry tracked by BarCrab's native D-Bus tray host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayItem {
+    /// Unique watcher registration key (`"<bus><path>"`).
+    pub service: String,
+    pub bus_name: String,
+    pub object_path: String,
+    pub id: String,
+    pub title: String,
+    pub tooltip: String,
+    pub status: String,
+    pub item_is_menu: bool,
+    pub icon: Option<TrayIconRgba>,
+}
+
+impl TrayItem {
+    pub fn display_label(&self) -> &str {
+        if !self.tooltip.is_empty() {
+            &self.tooltip
+        } else if !self.title.is_empty() {
+            &self.title
+        } else if !self.id.is_empty() {
+            &self.id
+        } else {
+            "Tray"
+        }
+    }
+}
+
+/// Available Wayland monitor output selectable at runtime in Settings or via `barcrab ctl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputOption {
+    pub name: String,
+    pub description: String,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// Events routed to the `calloop` main loop from background workers and IPC.
 #[derive(Debug)]
 pub enum AppEvent {
@@ -142,6 +188,9 @@ pub enum AppEvent {
     ActiveWindowChanged(String),
     /// Currently focused output/monitor connector name changed (e.g., `"eDP-1"`, `"DP-1"`).
     FocusedOutputChanged(String),
+    /// Global cursor position normalized relative to the active monitor's top-center notch
+    /// (`norm_x` in `-1.0..=1.0`, `norm_y` in `0.0..=1.0`).
+    CursorMoved { norm_x: f32, norm_y: f32 },
 
     /// Audio sink & microphone state updated via `pactl subscribe`.
     AudioChanged {
@@ -152,6 +201,8 @@ pub enum AppEvent {
         available: bool,
         show_osd: bool,
     },
+    /// Real-time 5-band audio spectrum sampled from the default PipeWire/PulseAudio monitor.
+    AudioSpectrum { bands: [f32; 5], active: bool },
 
     /// MPRIS2 player metadata or playback state updated.
     MediaChanged(MediaState),
@@ -160,6 +211,9 @@ pub enum AppEvent {
     NotificationReceived(NotificationItem),
     /// D-Bus `CloseNotification(id)` invoked by sender.
     NotificationClosedByClient(u32),
+
+    /// Native `StatusNotifierWatcher` / SNI system tray list updated.
+    TrayUpdated(Vec<TrayItem>),
 
     /// Internal laptop backlight discovered or updated via sysfs `inotify`.
     InternalBrightnessChanged {

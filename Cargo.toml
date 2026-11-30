@@ -1,19 +1,32 @@
 [package]
 name = "barcrab"
-version = "0.1.1"
+version = "0.1.7"
 edition = "2021"
 rust-version = "1.89"
-description = "Ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar"
+description = "Ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar & ext-session-lock-v1 lockscreen"
 license = "MIT"
 repository = "https://github.com/mustafabayramguven/BarCrab"
-keywords = ["wayland", "status-bar", "notch", "niri", "hyprland"]
+keywords = ["wayland", "status-bar", "notch", "lockscreen", "hyprland"]
 categories = ["gui", "os::linux-apis"]
 
+[lib]
+name = "barcrab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "barcrab"
+path = "src/main.rs"
+
+[[bin]]
+name = "barcrab-lock"
+path = "src/bin/barcrab_lock.rs"
+
 [dependencies]
-# Wayland client & wlr-layer-shell (matching calloop 0.14)
+# Wayland client, wlr-layer-shell, ext-session-lock-v1 & xdg-shell (matching calloop 0.14)
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"
 calloop = "0.14"
+libc = "0.2"
 
 # Pure-CPU 2D & text rendering (zero GPU context overhead)
 tiny-skia = "0.12"

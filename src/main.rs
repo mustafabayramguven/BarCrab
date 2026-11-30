@@ -1,26 +1,11 @@
-//! BarCrab — Ultra-Lightweight, Animated, Toolkit-Free Wayland Dynamic Notch.
-
-mod app;
-mod audio;
-mod brightness;
-mod cli;
-mod compositor;
-mod config;
-mod dbus;
-mod event;
-mod ipc;
-mod network;
-mod physics;
-mod render;
-mod state;
-mod telemetry;
-mod wallpaper;
+//! BarCrab — Ultra-Lightweight, Animated, Toolkit-Free Wayland Dynamic Notch & Lockscreen.
 
 use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{parse_args, CliAction, HELP_TEXT};
+use barcrab::cli::{parse_args, CliAction, HELP_TEXT};
+use barcrab::{app, config, ipc, lock};
 
 fn main() -> ExitCode {
     let action = match parse_args(std::env::args()) {
@@ -40,6 +25,7 @@ fn main() -> ExitCode {
             println!("barcrab {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        CliAction::RunLock(opts) => lock::execute(opts),
         CliAction::Control(req) => match ipc::send_request(&req) {
             Ok(reply) => {
                 if !reply.is_empty() {

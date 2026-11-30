@@ -51,6 +51,12 @@ impl MprisController {
     }
 }
 
+impl Default for MprisController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Run the fully reactive MPRIS2 observer task on the session bus.
 pub async fn run_mpris_watcher(
     conn: Connection,

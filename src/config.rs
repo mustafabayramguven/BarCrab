@@ -120,8 +120,8 @@ corner_radius = 18.0
 wing_radius = 14.0
 
 [geometry]
-# Compact idle notch dimensions
-compact_width = 244
+# Compact idle notch dimensions (roomy center stage for cartoon eyes + edge RAM/CPU bars)
+compact_width = 286
 compact_height = 32
 # Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
 expanded_width = 456
@@ -143,6 +143,10 @@ hover_opens_hub = true
 hover_open_delay_ms = 240
 # Grace delay before collapsing hub after pointer leaves
 hub_close_delay_ms = 360
+# Right-click horizontal dodge behavior: "away_and_center" (dodge away from cursor, then back to center) or "cycle" (Center -> Right -> Left -> Center)
+dodge_mode = "away_and_center"
+# Horizontal inset from screen edge when dodged to Left or Right (logical px)
+dodge_edge_padding = 20
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -155,6 +159,7 @@ preset = "snappy"
 enabled = true
 default_timeout_ms = 4500
 max_body_lines = 2
+max_history = 30
 dnd_on_startup = false
 urgency_low = "#7B8494FF"
 urgency_normal = "#E2E7F0FF"
@@ -190,15 +195,27 @@ current = ""
 # Example: "swww img {path} --transition-type grow"
 command = ""
 
+[companion]
+# Minimalist pure-white shadow-cat eyes persistent across Idle, Expanded Hub, Notifications & OSD
+enabled = true
+track_cursor = true
+blink = true
+ask_questions = true
+question_interval_secs = 75
+
 [modules]
 workspaces = true
+# Minimum numbered workspace pills shown on Hyprland (0 = only currently existing workspaces)
+min_workspaces = 5
 clock = true
 clock_format = "%H:%M"
 date_format = "%a, %b %d"
 media = true
 media_equalizer_animate = true
 audio = true
+audio_visualizer = true
 audio_step = 5
+tray = true
 network = true
 battery = true
 low_battery_threshold = 20
@@ -215,6 +232,7 @@ pub struct Config {
     pub notifications: NotificationsConfig,
     pub brightness: BrightnessConfig,
     pub wallpaper: WallpaperConfig,
+    pub companion: CompanionConfig,
     pub modules: ModulesConfig,
 }
 
@@ -312,6 +330,17 @@ impl ThemeColors {
     }
 }
 
+/// Right-click horizontal dodge policy for the top-edge notch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DodgeMode {
+    /// Center -> away from cursor (Left or Right), then right-click again -> Center.
+    #[default]
+    AwayAndCenter,
+    /// Deterministic cycle: Center -> Right -> Left -> Center.
+    Cycle,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GeometryConfig {
@@ -329,12 +358,14 @@ pub struct GeometryConfig {
     pub hover_opens_hub: bool,
     pub hover_open_delay_ms: u64,
     pub hub_close_delay_ms: u64,
+    pub dodge_mode: DodgeMode,
+    pub dodge_edge_padding: u32,
 }
 
 impl Default for GeometryConfig {
     fn default() -> Self {
         Self {
-            compact_width: 244,
+            compact_width: 286,
             compact_height: 32,
             expanded_width: 456,
             expanded_height: 296,
@@ -348,6 +379,8 @@ impl Default for GeometryConfig {
             hover_opens_hub: true,
             hover_open_delay_ms: 240,
             hub_close_delay_ms: 360,
+            dodge_mode: DodgeMode::AwayAndCenter,
+            dodge_edge_padding: 20,
         }
     }
 }
@@ -363,13 +396,13 @@ impl GeometryConfig {
             .max(self.osd_width);
         let max_h = self
             .compact_height
-            .max(self.expanded_height + 110)
+            .max(self.expanded_height + 150)
             .max(self.notification_height)
             .max(self.osd_height);
 
         let wing_pad = (wing_radius.ceil() as u32) * 2;
         let width = (max_w + wing_pad + 64).clamp(520, 960);
-        let height = (max_h + 36).clamp(320, 520);
+        let height = (max_h + 36).clamp(340, 560);
         (width, height)
     }
 }
@@ -397,6 +430,7 @@ pub struct NotificationsConfig {
     pub enabled: bool,
     pub default_timeout_ms: u64,
     pub max_body_lines: usize,
+    pub max_history: usize,
     pub dnd_on_startup: bool,
     pub urgency_low: String,
     pub urgency_normal: String,
@@ -409,6 +443,7 @@ impl Default for NotificationsConfig {
             enabled: true,
             default_timeout_ms: 4500,
             max_body_lines: 2,
+            max_history: 30,
             dnd_on_startup: false,
             urgency_low: "#7B8494FF".into(),
             urgency_normal: "#E2E7F0FF".into(),
@@ -479,15 +514,40 @@ impl Default for WallpaperConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+pub struct CompanionConfig {
+    pub enabled: bool,
+    pub track_cursor: bool,
+    pub blink: bool,
+    pub ask_questions: bool,
+    pub question_interval_secs: u64,
+}
+
+impl Default for CompanionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            track_cursor: true,
+            blink: true,
+            ask_questions: true,
+            question_interval_secs: 75,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ModulesConfig {
     pub workspaces: bool,
+    pub min_workspaces: u8,
     pub clock: bool,
     pub clock_format: String,
     pub date_format: String,
     pub media: bool,
     pub media_equalizer_animate: bool,
     pub audio: bool,
+    pub audio_visualizer: bool,
     pub audio_step: i32,
+    pub tray: bool,
     pub network: bool,
     pub battery: bool,
     pub low_battery_threshold: u8,
@@ -499,13 +559,16 @@ impl Default for ModulesConfig {
     fn default() -> Self {
         Self {
             workspaces: true,
+            min_workspaces: 5,
             clock: true,
             clock_format: "%H:%M".into(),
             date_format: "%a, %b %d".into(),
             media: true,
             media_equalizer_animate: true,
             audio: true,
+            audio_visualizer: true,
             audio_step: 5,
+            tray: true,
             network: true,
             battery: true,
             low_battery_threshold: 20,
@@ -702,10 +765,13 @@ mod tests {
     #[test]
     fn default_template_parses_cleanly() {
         let cfg: Config = toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("valid default TOML");
-        assert_eq!(cfg.geometry.compact_width, 244);
+        assert_eq!(cfg.geometry.compact_width, 286);
         assert_eq!(cfg.brightness.ddcutil_debounce_ms, 150);
         assert_eq!(cfg.animation.preset, AnimationPreset::Snappy);
         assert!(cfg.notifications.enabled);
+        assert!(cfg.companion.enabled);
+        assert!(cfg.modules.tray);
+        assert!(cfg.modules.audio_visualizer);
         assert_eq!(cfg.wallpaper.directory, "~/Pictures/Wallpapers");
     }
 

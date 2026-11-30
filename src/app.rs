@@ -22,7 +22,9 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        pointer::{PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_RIGHT},
+        pointer::{
+            PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
+        },
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -47,7 +49,7 @@ use crate::brightness::{is_internal_output_name, BrightnessManager};
 use crate::compositor::{detect_backend, CompositorBackend};
 use crate::config::{load_from_path, spawn_config_watcher, Config};
 use crate::dbus::DbusHandle;
-use crate::event::AppEvent;
+use crate::event::{AppEvent, OutputOption};
 use crate::ipc::attach_ipc_server;
 use crate::ipc::protocol::{
     BrightnessTarget, ControlRequest, DndAction, KbdBacklightAction, ValueChange, VolumeAction,
@@ -88,18 +90,26 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
 
     // Start reactive subsystems (all sleeping when idle -> 0.0% CPU)
     let config_watcher = spawn_config_watcher(config_path.clone(), event_tx.clone());
-    let compositor_backend = detect_backend();
+    let compositor_backend = detect_backend(
+        config.modules.min_workspaces,
+        config.companion.enabled && config.companion.track_cursor,
+    );
+    compositor_backend.set_target_output(&config.geometry.output);
     compositor_backend.start(event_tx.clone());
 
     let dbus = DbusHandle::start(&config, event_tx.clone());
-    let audio = AudioController::start(event_tx.clone());
+    let audio = AudioController::start(event_tx.clone(), config.modules.audio_visualizer);
     let brightness = BrightnessManager::start(&config.brightness, event_tx.clone());
     let network = NetworkController::start(event_tx.clone());
     let wallpaper = WallpaperManager::new();
 
+    let mut telemetry_sampler = TelemetrySampler::new();
     let mut state = NotchState::new(config.clone());
     if state.config.modules.battery {
         state.battery = read_initial_battery();
+    }
+    if state.config.companion.enabled || state.config.modules.telemetry {
+        state.set_telemetry(telemetry_sampler.sample());
     }
 
     // Create layer surface (initially binding without specific output, then resolving output if needed)
@@ -114,7 +124,9 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
 
     let surface = compositor_state.create_surface(&qh);
     let layer = layer_shell.create_layer_surface(&qh, surface, layer_kind, Some("barcrab"), None);
-    layer.set_anchor(Anchor::TOP);
+    let initial_margin = state.surface_left_margin();
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_margin(0, 0, 0, initial_margin);
     layer.set_size(canvas_w, canvas_h);
     layer.set_exclusive_zone(config.geometry.exclusive_zone);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -162,12 +174,13 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         brightness,
         network,
         wallpaper,
-        telemetry_sampler: TelemetrySampler::new(),
+        telemetry_sampler,
 
         frame_pending: false,
         dirty: true,
         last_frame_time: None,
         last_input_rects: Some(initial_rects),
+        last_left_margin: initial_margin,
         full_blit_remaining: 2,
         target_output_rebound: config.geometry.output.trim().is_empty(),
 
@@ -176,12 +189,14 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         hover_open_timer: None,
         hub_close_timer: None,
         telemetry_timer: None,
+        companion_question_timer: None,
     };
 
     // Perform initial Wayland roundtrip so outputs/seats settle cleanly before entering calloop
     let _ = event_queue.roundtrip(&mut app);
 
-    // If user configured a specific target monitor output name and it's present, rebind layer surface
+    // Populate available monitor outputs and bind configured target monitor if present
+    app.refresh_available_outputs();
     app.maybe_rebind_target_output();
 
     // Register Wayland socket into calloop
@@ -213,6 +228,70 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
             TimeoutAction::ToDuration(next_clock_tick_duration(
                 &app.state.config.modules.clock_format,
             ))
+        },
+    );
+
+    // Lightweight 2s CPU/RAM sampler for far-left RAM and far-right CPU edge bars in Idle.
+    // Zero unnecessary redraws: only animates/redraws if CPU or RAM load changed by >= 2%.
+    let _ = loop_handle.insert_source(
+        Timer::from_duration(Duration::from_secs(2)),
+        |_, _, app: &mut BarCrabApp| {
+            if (app.state.config.modules.telemetry || app.state.config.companion.enabled)
+                && app.telemetry_timer.is_none()
+            {
+                let prev_cpu = app.state.telemetry.cpu_percent;
+                let prev_ram = app.state.telemetry.ram_percent;
+                let snap = app.telemetry_sampler.sample();
+                let changed = (snap.cpu_percent - prev_cpu).abs() >= 2.0
+                    || (snap.ram_percent - prev_ram).abs() >= 2.0;
+                app.state.telemetry = snap;
+                if changed {
+                    app.state.sync_telemetry_springs();
+                    if matches!(app.state.mode, NotchMode::Idle) {
+                        app.request_redraw();
+                    }
+                }
+            }
+            TimeoutAction::ToDuration(Duration::from_secs(2))
+        },
+    );
+
+    // Organic shadow-cat blink timer (randomized 3.6s..7.6s, occasional double-blink across all modes)
+    let _ = loop_handle.insert_source(
+        Timer::from_duration(Duration::from_millis(4200)),
+        |_, _, app: &mut BarCrabApp| {
+            if app.state.config.companion.enabled && app.state.config.companion.blink {
+                let double = app.state.next_rand_u64().is_multiple_of(5);
+                app.state.trigger_blink(double);
+                app.request_redraw();
+            }
+            let next_ms = 3600 + (app.state.next_rand_u64() % 4000);
+            TimeoutAction::ToDuration(Duration::from_millis(next_ms))
+        },
+    );
+
+    // Occasional playful Turkish question timer (never interrupts DND / ExpandedHub / Notifications)
+    let first_q_secs = app
+        .state
+        .config
+        .companion
+        .question_interval_secs
+        .clamp(15, 600);
+    let _ = loop_handle.insert_source(
+        Timer::from_duration(Duration::from_secs(first_q_secs)),
+        |_, _, app: &mut BarCrabApp| {
+            if app.state.ask_companion_question(false) {
+                app.schedule_companion_question_dismiss();
+                app.request_redraw();
+            }
+            let base = app
+                .state
+                .config
+                .companion
+                .question_interval_secs
+                .clamp(15, 600);
+            let jitter = app.state.next_rand_u64() % 25;
+            TimeoutAction::ToDuration(Duration::from_secs(base + jitter))
         },
     );
 
@@ -271,6 +350,7 @@ struct BarCrabApp {
     dirty: bool,
     last_frame_time: Option<Instant>,
     last_input_rects: Option<[IntRect; 2]>,
+    last_left_margin: i32,
     full_blit_remaining: u8,
     target_output_rebound: bool,
 
@@ -280,9 +360,92 @@ struct BarCrabApp {
     hover_open_timer: Option<RegistrationToken>,
     hub_close_timer: Option<RegistrationToken>,
     telemetry_timer: Option<RegistrationToken>,
+    companion_question_timer: Option<RegistrationToken>,
 }
 
 impl BarCrabApp {
+    fn sync_active_output_width(&mut self, preferred_output: Option<&wl_output::WlOutput>) {
+        let mut resolved_w: Option<u32> = None;
+        if let Some(out) = preferred_output {
+            if let Some(info) = self.output_state.info(out) {
+                if let Some((w, _)) = info.logical_size.filter(|(w, _)| *w > 0) {
+                    resolved_w = Some(w as u32);
+                } else if let Some(mode) = info.modes.iter().find(|m| m.current) {
+                    let s = info.scale_factor.max(1);
+                    resolved_w = Some((mode.dimensions.0 / s).max(320) as u32);
+                }
+            }
+        }
+        if resolved_w.is_none() {
+            let target = self.state.config.geometry.output.trim();
+            let chosen = if !target.is_empty() {
+                self.state
+                    .available_outputs
+                    .iter()
+                    .find(|o| o.name == target)
+                    .or_else(|| self.state.available_outputs.first())
+            } else {
+                self.state
+                    .available_outputs
+                    .iter()
+                    .find(|o| o.name == self.state.focused_output)
+                    .or_else(|| self.state.available_outputs.first())
+            };
+            if let Some(opt) = chosen {
+                if opt.width > 0 {
+                    resolved_w = Some(opt.width as u32);
+                }
+            }
+        }
+        if let Some(w) = resolved_w {
+            let prev = self.state.output_width;
+            self.state.set_output_width(w, true);
+            if (self.state.output_width - prev).abs() >= 1.0 {
+                let margin = self.state.surface_left_margin();
+                if margin != self.last_left_margin {
+                    self.layer.set_margin(0, 0, 0, margin);
+                    self.last_left_margin = margin;
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn refresh_available_outputs(&mut self) {
+        let mut list: Vec<OutputOption> = self
+            .output_state
+            .outputs()
+            .filter_map(|out| {
+                let info = self.output_state.info(&out)?;
+                let name = info.name.filter(|n| !n.trim().is_empty())?;
+                let (w, h) = info.logical_size.unwrap_or_else(|| {
+                    let s = info.scale_factor.max(1);
+                    info.modes
+                        .iter()
+                        .find(|m| m.current)
+                        .map(|m| (m.dimensions.0 / s, m.dimensions.1 / s))
+                        .unwrap_or((1920, 1080))
+                });
+                Some(OutputOption {
+                    name,
+                    description: info.description.unwrap_or_default(),
+                    width: w,
+                    height: h,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.state.available_outputs != list {
+            self.state.available_outputs = list;
+            if matches!(self.state.mode, NotchMode::ExpandedHub)
+                && self.state.hub_tab == HubTab::Settings
+            {
+                self.request_redraw();
+            }
+        }
+        self.sync_active_output_width(None);
+    }
+
     fn maybe_rebind_target_output(&mut self) {
         if self.target_output_rebound {
             return;
@@ -292,19 +455,43 @@ impl BarCrabApp {
             self.target_output_rebound = true;
             return;
         }
+        if self.rebind_output(&target) {
+            self.target_output_rebound = true;
+        }
+    }
 
-        let matched = self.output_state.outputs().find(|out| {
-            self.output_state
-                .info(out)
-                .and_then(|i| i.name)
-                .is_some_and(|n| n == target)
-        });
-
-        let Some(output) = matched else {
-            return;
+    /// Live-rebind the Wayland `zwlr_layer_shell_v1` surface onto `output_name`
+    /// (`""` = compositor default / Auto) without restarting BarCrab.
+    fn rebind_output(&mut self, output_name: &str) -> bool {
+        let target = output_name.trim();
+        let matched = if target.is_empty() {
+            None
+        } else {
+            let found = self.output_state.outputs().find(|out| {
+                self.output_state
+                    .info(out)
+                    .and_then(|i| i.name)
+                    .is_some_and(|n| n == target)
+            });
+            if found.is_none() {
+                warn!("Requested monitor `{target}` is not currently connected");
+                return false;
+            }
+            found
         };
 
-        info!("Binding BarCrab layer surface to monitor `{target}`");
+        if target.is_empty() {
+            info!("Binding BarCrab layer surface to compositor default monitor (Auto)");
+        } else {
+            info!("Binding BarCrab layer surface to monitor `{target}`");
+        }
+        if let Some(ref out) = matched {
+            if let Some(info) = self.output_state.info(out) {
+                if let Some((w, _)) = info.logical_size.filter(|(w, _)| *w > 0) {
+                    self.state.set_output_width(w as u32, true);
+                }
+            }
+        }
         let layer_kind = match self
             .state
             .config
@@ -322,9 +509,11 @@ impl BarCrabApp {
             surface,
             layer_kind,
             Some("barcrab"),
-            Some(&output),
+            matched.as_ref(),
         );
-        new_layer.set_anchor(Anchor::TOP);
+        let margin = self.state.surface_left_margin();
+        new_layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        new_layer.set_margin(0, 0, 0, margin);
         new_layer.set_size(self.state.canvas_width, self.state.canvas_height);
         new_layer.set_exclusive_zone(self.state.config.geometry.exclusive_zone);
         new_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -332,13 +521,31 @@ impl BarCrabApp {
             new_layer.wl_surface().set_buffer_scale(self.scale_factor);
         }
         self.layer = new_layer;
+        self.last_left_margin = margin;
         self.last_input_rects = None;
         self.update_input_region();
         self.configured = false;
         self.frame_pending = false;
         self.full_blit_remaining = 2;
         self.layer.commit();
-        self.target_output_rebound = true;
+        self.compositor_backend.set_target_output(target);
+        true
+    }
+
+    fn schedule_companion_question_dismiss(&mut self) {
+        Self::cancel_timer(&self.loop_handle, &mut self.companion_question_timer);
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(4800)),
+            |_, _, app: &mut BarCrabApp| {
+                app.companion_question_timer = None;
+                if app.state.dismiss_companion_question() {
+                    app.request_redraw();
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            self.companion_question_timer = Some(tok);
+        }
     }
 
     /// Schedule a redraw if configured and no Wayland frame callback is currently in flight.
@@ -366,8 +573,8 @@ impl BarCrabApp {
         }
     }
 
-    /// Render a single frame into double-buffered `wl_shm`, update input mask + damage,
-    /// and request a `wl_surface.frame` callback ONLY if animations remain active.
+    /// Render a single frame into double-buffered `wl_shm`, update input mask + damage +
+    /// horizontal dodge margin, and request `wl_surface.frame` ONLY while animations move.
     fn draw_frame(&mut self) {
         if !self.configured {
             return;
@@ -401,28 +608,37 @@ impl BarCrabApp {
                 }
             };
 
-        // `SlotPool::create_buffer` hands out whichever slot is free (and grows the pool while the
-        // compositor still holds earlier buffers), so a slot's old contents can be many frames
-        // stale. A partial "last two frames" blit therefore resurrects old pixels as ghost
-        // trails. Always copy the full canvas; it is cheap at notch sizes.
-        let _ = blit_rect;
-        self.full_blit_remaining = 0;
-        self.renderer
-            .blit_to_argb8888(canvas, IntRect::new(0, 0, buf_w, buf_h));
+        let full_damage = if self.full_blit_remaining > 0 {
+            self.full_blit_remaining -= 1;
+            true
+        } else {
+            false
+        };
+        self.renderer.blit_to_argb8888(canvas, blit_rect);
 
-        // Update dynamic input region matching the current animated notch silhouette
+        // Atomically sync horizontal layer-shell left margin & dynamic click-through input region
+        let left_margin = self.state.surface_left_margin();
+        if left_margin != self.last_left_margin {
+            self.layer.set_margin(0, 0, 0, left_margin);
+            self.last_left_margin = left_margin;
+        }
         self.update_input_region();
 
         let wl_surface = self.layer.wl_surface();
         wl_surface.set_buffer_scale(scale);
 
         // Submit accurate buffer damage region (keeps compositor overhead minimal)
-        if !damage_rect.is_empty() {
+        let submit_damage = if full_damage {
+            IntRect::new(0, 0, buf_w, buf_h)
+        } else {
+            damage_rect
+        };
+        if !submit_damage.is_empty() {
             wl_surface.damage_buffer(
-                damage_rect.x,
-                damage_rect.y,
-                damage_rect.width,
-                damage_rect.height,
+                submit_damage.x,
+                submit_damage.y,
+                submit_damage.width,
+                submit_damage.height,
             );
         }
 
@@ -467,14 +683,16 @@ impl BarCrabApp {
                     );
                 }
             }
+            HubTab::Calendar => self.state.calendar_reset_today(),
+            HubTab::Alerts => self.state.mark_notifications_read(),
             HubTab::Controls => {}
         }
 
-        // Sample CPU, RAM & live network speed ONLY while ExpandedHub is open!
+        // Sample CPU, RAM & live network speed at 1 Hz while ExpandedHub is open
         if (self.state.config.modules.telemetry || self.state.config.modules.network)
             && self.telemetry_timer.is_none()
         {
-            self.state.telemetry = self.telemetry_sampler.sample();
+            self.state.set_telemetry(self.telemetry_sampler.sample());
             let res = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_secs(1)),
                 |_, _, app: &mut BarCrabApp| {
@@ -482,7 +700,7 @@ impl BarCrabApp {
                         app.telemetry_timer = None;
                         return TimeoutAction::Drop;
                     }
-                    app.state.telemetry = app.telemetry_sampler.sample();
+                    app.state.set_telemetry(app.telemetry_sampler.sample());
                     app.request_redraw();
                     TimeoutAction::ToDuration(Duration::from_secs(1))
                 },
@@ -504,8 +722,9 @@ impl BarCrabApp {
                     self.event_tx.clone(),
                 );
             }
-            HubTab::Controls => {}
+            HubTab::Calendar | HubTab::Alerts | HubTab::Controls => {}
         }
+        self.state.sync_spring_targets();
         self.request_redraw();
     }
 
@@ -600,9 +819,14 @@ impl BarCrabApp {
                 {
                     return;
                 }
+                let prev_output = self.state.config.geometry.output.trim().to_string();
+                let next_output = cfg.geometry.output.trim().to_string();
                 self.brightness.update_config(&cfg.brightness);
                 self.layer.set_exclusive_zone(cfg.geometry.exclusive_zone);
                 self.state.apply_config(*cfg);
+                if prev_output != next_output {
+                    self.rebind_output(&next_output);
+                }
                 self.request_redraw();
             }
             AppEvent::WorkspacesUpdated(workspaces) => {
@@ -618,6 +842,20 @@ impl BarCrabApp {
             }
             AppEvent::FocusedOutputChanged(output) => {
                 self.state.focused_output = output;
+            }
+            AppEvent::CursorMoved { norm_x, norm_y } => {
+                if self.state.config.companion.enabled && self.state.config.companion.track_cursor {
+                    // Convert monitor-normalized [-1, 1] cursor X into monitor logical X,
+                    // then compute gaze relative to the bar's live horizontal screen position
+                    // so eyes track accurately whether docked Center, Left, or Right.
+                    let out_w = self.state.output_width.max(320.0);
+                    let cursor_screen_x = (norm_x.clamp(-1.0, 1.0) * 0.5 + 0.5) * out_w;
+                    let rel_x = ((cursor_screen_x - self.state.springs.pos_x.current)
+                        / (out_w * 0.42).max(160.0))
+                    .clamp(-1.0, 1.0);
+                    self.state.set_eye_look(rel_x, norm_y);
+                    self.request_redraw();
+                }
             }
             AppEvent::AudioChanged {
                 volume,
@@ -647,6 +885,18 @@ impl BarCrabApp {
                 }
                 self.request_redraw();
             }
+            AppEvent::AudioSpectrum { bands, active } => {
+                if self.state.config.modules.audio_visualizer {
+                    self.state.update_audio_spectrum(bands, active);
+                    if matches!(self.state.mode, NotchMode::Idle)
+                        || (matches!(self.state.mode, NotchMode::ExpandedHub)
+                            && self.state.hub_tab == HubTab::Controls
+                            && self.state.media.active)
+                    {
+                        self.request_redraw();
+                    }
+                }
+            }
             AppEvent::MediaChanged(media) => {
                 self.state
                     .springs
@@ -656,13 +906,21 @@ impl BarCrabApp {
                 self.state.sync_spring_targets();
                 self.request_redraw();
             }
+            AppEvent::TrayUpdated(items) => {
+                self.state.tray_items = items;
+                self.state.sync_spring_targets();
+                self.request_redraw();
+            }
             AppEvent::NotificationReceived(item) => {
                 if self.state.push_notification(item) {
                     if matches!(self.state.mode, NotchMode::Notification) {
                         self.schedule_notification_timer();
                     }
-                    self.request_redraw();
+                } else {
+                    // Popup suppressed by DND: history still updated -> refresh unread badge
+                    self.state.sync_spring_targets();
                 }
+                self.request_redraw();
             }
             AppEvent::NotificationClosedByClient(id) => {
                 if self.state.close_notification_by_id(id) {
@@ -890,10 +1148,78 @@ impl BarCrabApp {
                 self.enter_expanded_hub();
                 "{\"ok\":true,\"tab\":\"network\"}".into()
             }
+            ControlRequest::OpenCalendar => {
+                self.state.hub_tab = HubTab::Calendar;
+                self.enter_expanded_hub();
+                "{\"ok\":true,\"tab\":\"calendar\"}".into()
+            }
+            ControlRequest::OpenNotifications => {
+                self.state.hub_tab = HubTab::Alerts;
+                self.enter_expanded_hub();
+                format!(
+                    "{{\"ok\":true,\"tab\":\"alerts\",\"history\":{}}}",
+                    self.state.notification_history.len()
+                )
+            }
+            ControlRequest::ClearNotifications => {
+                let n = self.state.notification_history.len();
+                self.state.clear_notification_history();
+                self.request_redraw();
+                format!("{{\"ok\":true,\"cleared\":{n}}}")
+            }
             ControlRequest::OpenSettings => {
                 self.state.hub_tab = HubTab::Settings;
                 self.enter_expanded_hub();
                 "{\"ok\":true,\"tab\":\"settings\"}".into()
+            }
+            ControlRequest::SetOutput { output } => {
+                let target = output.trim().to_string();
+                if self.rebind_output(&target) {
+                    self.state.config.geometry.output = target.clone();
+                    self.persist_config();
+                    self.request_redraw();
+                    serde_json::json!({
+                        "ok": true,
+                        "output": if target.is_empty() { "auto" } else { target.as_str() }
+                    })
+                    .to_string()
+                } else {
+                    let avail: Vec<&str> = self
+                        .state
+                        .available_outputs
+                        .iter()
+                        .map(|o| o.name.as_str())
+                        .collect();
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("monitor `{target}` not found"),
+                        "available_outputs": avail
+                    })
+                    .to_string()
+                }
+            }
+            ControlRequest::PokeCompanion => {
+                if self.state.ask_companion_question(true) {
+                    self.schedule_companion_question_dismiss();
+                    self.request_redraw();
+                    serde_json::json!({
+                        "ok": true,
+                        "question": self.state.companion_question
+                    })
+                    .to_string()
+                } else {
+                    "{\"ok\":false,\"error\":\"companion disabled\"}".into()
+                }
+            }
+            ControlRequest::Dodge { action } => {
+                Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                let pos = self.state.apply_dodge_action(action);
+                self.request_redraw();
+                serde_json::json!({
+                    "ok": true,
+                    "dock_pos": pos.as_str()
+                })
+                .to_string()
             }
             ControlRequest::Brightness { target, change } => {
                 let resolved = match target {
@@ -1043,12 +1369,27 @@ impl BarCrabApp {
                         })
                     })
                     .collect();
+                let outputs: Vec<&str> = self
+                    .state
+                    .available_outputs
+                    .iter()
+                    .map(|o| o.name.as_str())
+                    .collect();
                 serde_json::json!({
                     "ok": true,
                     "backend": self.compositor_backend.name(),
                     "mode": mode_str,
+                    "dock_pos": self.state.dock_pos.as_str(),
+                    "output_width": self.state.output_width.round() as u32,
+                    "selected_output": if self.state.config.geometry.output.is_empty() { "auto" } else { self.state.config.geometry.output.as_str() },
+                    "available_outputs": outputs,
                     "focused_output": self.state.focused_output,
                     "dnd": self.state.dnd,
+                    "companion_enabled": self.state.config.companion.enabled,
+                    "audio_spectrum_active": self.state.audio_spectrum_active,
+                    "tray_items_count": self.state.tray_items.len(),
+                    "unread_notifications": self.state.unread_notification_count(),
+                    "notification_history_count": self.state.notification_history.len(),
                     "audio": {
                         "available": self.state.audio_available,
                         "volume": self.state.audio_volume,
@@ -1182,8 +1523,9 @@ impl CompositorHandler for BarCrabApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        self.sync_active_output_width(Some(output));
     }
 
     fn surface_leave(
@@ -1207,6 +1549,7 @@ impl OutputHandler for BarCrabApp {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_available_outputs();
         self.maybe_rebind_target_output();
     }
 
@@ -1216,6 +1559,7 @@ impl OutputHandler for BarCrabApp {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_available_outputs();
         self.maybe_rebind_target_output();
     }
 
@@ -1225,6 +1569,7 @@ impl OutputHandler for BarCrabApp {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        self.refresh_available_outputs();
     }
 }
 
@@ -1388,6 +1733,17 @@ impl PointerHandler for BarCrabApp {
                     self.request_redraw();
                 }
                 PointerEventKind::Motion { .. } => {
+                    if self.state.config.companion.enabled
+                        && self.state.config.companion.track_cursor
+                        && matches!(self.state.mode, NotchMode::Idle | NotchMode::ExpandedHub)
+                    {
+                        let geom = self.state.current_geometry();
+                        let norm_x =
+                            ((px - geom.center_x) / (geom.width * 0.45).max(1.0)).clamp(-1.0, 1.0);
+                        let norm_y = (py / (geom.height * 1.4).max(1.0)).clamp(0.0, 1.0);
+                        self.state.set_eye_look(norm_x, norm_y);
+                        self.request_redraw();
+                    }
                     if let Some(drag) = self.state.drag_target {
                         self.apply_slider_drag(drag, px);
                     } else {
@@ -1401,6 +1757,18 @@ impl PointerHandler for BarCrabApp {
                 PointerEventKind::Press { button, .. } => {
                     let hit = self.state.hit_test(px, py);
                     if button == BTN_RIGHT {
+                        if let Some(HitAction::TrayItem(idx)) = hit {
+                            if let Some(item) = self.state.tray_items.get(idx).cloned() {
+                                self.dbus.tray_action(
+                                    item.bus_name,
+                                    item.object_path,
+                                    "ContextMenu",
+                                    px.round() as i32,
+                                    py.round() as i32,
+                                );
+                            }
+                            continue;
+                        }
                         if matches!(self.state.mode, NotchMode::Notification) {
                             Self::cancel_timer(&self.loop_handle, &mut self.notif_timer);
                             if let Some(id) = self.state.dismiss_active_notification() {
@@ -1410,8 +1778,30 @@ impl PointerHandler for BarCrabApp {
                                 self.schedule_notification_timer();
                             }
                             self.request_redraw();
-                        } else if matches!(self.state.mode, NotchMode::ExpandedHub) {
-                            self.leave_expanded_hub();
+                        } else {
+                            // Right-click horizontal dodge: collapse ExpandedHub if open and slide away
+                            // so the underlying window controls/tabs become immediately clickable.
+                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                            if matches!(self.state.mode, NotchMode::ExpandedHub) {
+                                self.leave_expanded_hub();
+                            }
+                            self.state.trigger_right_click_dodge(px);
+                            self.request_redraw();
+                        }
+                        continue;
+                    }
+
+                    if button == BTN_MIDDLE {
+                        if let Some(HitAction::TrayItem(idx)) = hit {
+                            if let Some(item) = self.state.tray_items.get(idx).cloned() {
+                                self.dbus.tray_action(
+                                    item.bus_name,
+                                    item.object_path,
+                                    "SecondaryActivate",
+                                    px.round() as i32,
+                                    py.round() as i32,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -1524,6 +1914,76 @@ impl PointerHandler for BarCrabApp {
                             self.persist_config();
                             self.request_redraw();
                         }
+                        Some(HitAction::SelectOutput(opt_idx)) => {
+                            let target = match opt_idx {
+                                None => String::new(),
+                                Some(idx) => self
+                                    .state
+                                    .available_outputs
+                                    .get(idx)
+                                    .map(|o| o.name.clone())
+                                    .unwrap_or_default(),
+                            };
+                            if self.rebind_output(&target) {
+                                self.state.config.geometry.output = target;
+                                self.persist_config();
+                                self.request_redraw();
+                            }
+                        }
+                        Some(HitAction::ToggleCompanion) => {
+                            let next = !self.state.config.companion.enabled;
+                            self.state.config.companion.enabled = next;
+                            if !next {
+                                Self::cancel_timer(
+                                    &self.loop_handle,
+                                    &mut self.companion_question_timer,
+                                );
+                                self.state.dismiss_companion_question();
+                            }
+                            self.state.sync_spring_targets();
+                            self.persist_config();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::PokeCompanion) => {
+                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                            if self.state.poke_companion() {
+                                if self.state.companion_question.is_some() {
+                                    self.schedule_companion_question_dismiss();
+                                }
+                                self.request_redraw();
+                            }
+                        }
+                        Some(HitAction::DismissQuestion) => {
+                            Self::cancel_timer(
+                                &self.loop_handle,
+                                &mut self.companion_question_timer,
+                            );
+                            if self.state.dismiss_companion_question() {
+                                self.request_redraw();
+                            }
+                        }
+                        Some(HitAction::TelemetryBar { .. }) => {
+                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                            self.state.hub_tab = HubTab::Controls;
+                            self.enter_expanded_hub();
+                        }
+                        Some(HitAction::TrayItem(idx)) => {
+                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                            if let Some(item) = self.state.tray_items.get(idx).cloned() {
+                                let method = if item.item_is_menu {
+                                    "ContextMenu"
+                                } else {
+                                    "Activate"
+                                };
+                                self.dbus.tray_action(
+                                    item.bus_name,
+                                    item.object_path,
+                                    method,
+                                    px.round() as i32,
+                                    py.round() as i32,
+                                );
+                            }
+                        }
                         Some(HitAction::WallpaperPrev) => {
                             if !self.state.wallpapers.is_empty() {
                                 let pages = self.state.wallpapers.len().div_ceil(3);
@@ -1560,6 +2020,34 @@ impl PointerHandler for BarCrabApp {
                                 );
                                 self.request_redraw();
                             }
+                        }
+                        Some(HitAction::CalendarPrevMonth) => {
+                            self.state.calendar_prev_month();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::CalendarNextMonth) => {
+                            self.state.calendar_next_month();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::CalendarToday) => {
+                            self.state.calendar_reset_today();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::HistoryPrevPage) => {
+                            self.state.history_prev_page();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::HistoryNextPage) => {
+                            self.state.history_next_page();
+                            self.request_redraw();
+                        }
+                        Some(HitAction::HistoryDismiss(idx)) => {
+                            self.state.remove_history_item(idx);
+                            self.request_redraw();
+                        }
+                        Some(HitAction::HistoryClearAll) => {
+                            self.state.clear_notification_history();
+                            self.request_redraw();
                         }
                         Some(HitAction::NotificationPrimary) => {
                             Self::cancel_timer(&self.loop_handle, &mut self.notif_timer);

@@ -1,56 +1,84 @@
 # BarCrab
 
-**BarCrab** is an ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar written in **Rust**, targeting **Niri**, **Hyprland**, and generic `zwlr_layer_shell_v1` compositors (Arch / CachyOS / modern Linux).
+**BarCrab** is an ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar **and native Wayland lockscreen (`barcrab-lock`)** written in **Rust**, targeting **Hyprland**, **Niri**, **Sway**, **MangoWM**, **dwl**, and generic `zwlr_layer_shell_v1` / `ext-session-lock-v1` compositors (Arch / CachyOS / modern Linux).
 
 ## Core Philosophy & Performance
 
-- **Ultra-Low Memory (`< 15 MB` RSS):** Pure software rendering to double-buffered `wl_shm` buffers via `tiny-skia` + `cosmic-text`. No GTK, Qt, Iced, Slint, Electron, OpenGL, or Vulkan GPU contexts.
-- **`0.0%` Idle CPU & Zero Idle Redraw:** Strictly event-driven on a single-threaded `calloop` main loop. Wayland `wl_surface.frame` callbacks are requested **only** while a spring animation or active indicator is in motion and stop the exact millisecond motion settles.
-- **Dynamic Input Masking (`wl_region`):** Transparent margins outside the visible animated notch pass clicks directly through to underlying windows on every frame.
-- **Accurate Damage Tracking:** Submits tight `wl_surface.damage_buffer` regions covering only the animated silhouette.
-- **Spring Physics Motion:** Every width/height morph, corner radius & concave Bézier wing transition, opacity cross-fade, progress bar, and OSD pill is driven by a sub-stepped damped harmonic oscillator (`snappy`, `smooth`, `bouncy`, or custom `stiffness`/`damping`).
+- **Ultra-Low Memory (`< 30 MB` RSS, typically `~12–18 MB`):** Pure software rendering to `wl_shm` buffers via `tiny-skia` + `cosmic-text`. No GTK, Qt, Iced, Slint, Electron, OpenGL, or Vulkan GPU contexts.
+- **`0.0%` Idle CPU & Zero Idle Redraw:** Strictly event-driven on a single-threaded `calloop` main loop. Wayland `wl_surface.frame` callbacks are requested **only** while a spring animation, blink, or live audio spectrum is active and stop the exact millisecond motion settles.
+- **Dynamic Input Masking (`wl_region`) & True Click-Through Dodge:** Transparent margins and vacated screen areas pass clicks directly through to underlying windows on every frame.
+- **Accurate Damage Tracking:** Submits tight `wl_surface.damage_buffer` regions covering only the animated silhouette, with full pixel-clipped text rendering for zero ghost trails.
+- **Spring Physics Motion:** Every width/height morph, horizontal dodge slide, corner radius & concave Bézier wing transition, eye gaze follow, audio bar, opacity cross-fade, progress bar, and OSD pill is driven by a sub-stepped damped harmonic oscillator (`snappy`, `smooth`, `bouncy`, or custom `stiffness`/`damping`).
 
 ## Features
 
-- **Compact Idle Notch:** Concave cubic Bézier upper wings fused to the top edge, workspace indicators, wall-clock aligned clock (wakes once per minute), and contextual status pills shown only when relevant (playing media equalizer, muted audio, low battery, DND).
-- **Interactive D-Bus Notification Daemon:** Built-in `org.freedesktop.Notifications` server over lightweight `zbus` (`async-io`, no `tokio`). Hover pauses auto-dismiss; left-click activates/dismisses; right-click dismisses immediately. Gracefully steps aside with a clear warning if another daemon (`mako`, `dunst`, `swaync`) already owns the name.
-- **Expanded Control Hub (`Controls` | `Network` | `Settings` Tabs):** Hover (configurable dwell delay) or click to smoothly expand:
+- **Right-Click Horizontal Dodge (True Click-Through):**
+  - Right-click the notch to smoothly slide it horizontally away from your cursor (`Left` or `Right` with configurable `dodge_edge_padding`, default `20px`) so browser tabs or window toolbar buttons beneath the top-center notch become immediately clickable.
+  - Right-click again while docked on a side to return smoothly to `Center` (default `dodge_mode = "away_and_center"`, or set `dodge_mode = "cycle"` for `Center → Right → Left → Center`).
+  - Preserves System Tray right-click context menus, Notification right-click dismiss, and left-click expand/poke. Eyes glance subtly with slide inertia and keep tracking the cursor accurately from the new dodged position.
+  - Expanded Hub and Notification cards automatically clamp inside screen edges when dodged. Bind compositor hotkeys via `barcrab dodge left|right|center|toggle`.
+- **Native Wayland Lockscreen (`barcrab-lock` / `barcrab lock`):**
+  - Implements `ext-session-lock-v1` for **Hyprland, Niri, Sway, MangoWM, dwl** with full multi-monitor support, live hotplug coverage (newly plugged monitors are locked immediately), `xkbcommon` keyboard input (Turkish Q, dead keys, UTF-8, `Backspace`, `Ctrl+W`, `Ctrl+U`, `Esc`, `Enter`, Caps Lock indicator), and clean `unlock_and_destroy` teardown.
+  - **Real Async Linux PAM Authentication:** Runs on a dedicated worker thread via dynamic `libpam.so.0` loading (zero C dev headers required, `barcrab-lock` → `login` fallback), with volatile memory zeroization of password buffers and zero password logging.
+  - **Expressive Concept B Shadow-Cat Eye Choreography (Shared Eye Engine):**
+    - **Lock-In:** Eyes smoothly scale down from the top-center notch into the upper-center lock stage.
+    - **Idle:** Calm pure-white almond eyes with gentle breathing, natural blinking, and subtle cursor follow.
+    - **Typing Privacy Mode:** First keypress immediately averts gaze hard up-left or up-right with tilted head and innocent half-lids (*"totally not watching"*).
+    - **Sneaky Peek:** Pausing while characters are in the field (~2s, configurable) makes the eyes slyly dart down toward the password capsule; the next keypress snaps them guiltily away to the opposite corner!
+    - **Authenticating / Wrong Password / Unlock Success:** Centered pulse while verifying; suspicious furrowed feline squint + horizontal pill shake + crimson halo on wrong password; warm crescent `⌒ ⌒` happy blink & glide back up to the top notch on unlock.
+  - **Hyprlock-Inspired Config (`~/.config/barcrab/lock.toml`):** Supports `solid`, `image`, and live `screenshot_blur` (`zwlr_screencopy_manager_v1` + 3-pass box blur with automatic `solid` fallback), plus clock, date, eye scale, and input field styling.
+  - **Safe Preview / Windowed Mode:** Run `barcrab-lock --preview` (or `barcrab lock --windowed --preview-password 1234`) to test every animation and state inside a regular Wayland window without locking your session.
+- **Compact Idle Notch, Persistent Shadow-Cat Eyes & Edge RAM/CPU Bars:**
+  - Concave cubic Bézier upper wings fused to the top edge, **far-left vertical RAM meter bar** and **far-right vertical CPU meter bar** (spring-animated, restrained monochrome accent warming softly under heavy load; click to open full telemetry), workspace indicators (with Hyprland auto-discovery & configurable `min_workspaces`), wall-clock aligned clock (wakes once per minute), compact System Tray icons, real audio-reactive equalizer, and contextual status pills (muted audio, low battery, unread notification badge, DND).
+  - **Persistent White Shadow-Cat Eyes (`[companion]`):** Minimalist snow-white almond feline eyes with vertical obsidian pupils and a crisp pinpoint catchlight — staying smoothly anchored at top-center across **Idle, Expanded Hub, Notifications, and OSD** without ever disappearing. Tracks your mouse cursor with subtle 3D perspective turn, blinks with sleek angled feline eyelids, rests half-lidded under Do Not Disturb, tilts curiously on incoming notifications, and asks occasional short questions (click eyes or run `barcrab ctl poke`).
+- **Real-Time Audio-Reactive Equalizer:** Lightweight pure-Rust 5-band Goertzel DFT streaming `@DEFAULT_MONITOR@` via `parec` / `pw-record` (zero extra crates, zero events/redraws while silent, automatic reconnect on output sink switch, graceful MPRIS fallback).
+- **Native Wayland System Tray (`StatusNotifierWatcher` / SNI):** Pure-`zbus` system tray host & co-host decoding both `IconPixmap` (ARGB32) and theme PNG icons (capped to `24×24`, `< 50 KB` total) with left-click (`Activate`), right-click (`ContextMenu`), middle-click (`SecondaryActivate`), compact notch icons, and an interactive **Tray** strip with hover tooltips in the Hub.
+- **Interactive D-Bus Notification Daemon & History:** Built-in `org.freedesktop.Notifications` server over lightweight `zbus` (`async-io`, no `tokio`). Hover pauses auto-dismiss; left-click activates/dismisses; right-click dismisses immediately. All incoming notifications are automatically archived into the **Alerts** history tab (even while DND suppresses popups). Gracefully steps aside with a clear warning if another daemon (`mako`, `dunst`, `swaync`) already owns the name.
+- **Expanded Control Hub (`Controls` | `Network` | `Calendar` | `Alerts` | `Settings` Tabs):** Hover (configurable dwell delay) or click to smoothly expand:
   - **Controls Tab:**
-    - **MPRIS2 Media Player:** Track title, artist, Prev / Play-Pause / Next buttons, and progress bar.
+    - **MPRIS2 Media Player:** Track title, artist, Prev / Play-Pause / Next buttons, 5-bar real audio equalizer, and progress bar.
     - **Audio Control:** Interactive volume slider, mute toggle, **microphone mute** button, **output sink switcher** (Speakers ↔ Headphones), and mouse wheel scroll anywhere on the notch (reactive `pactl subscribe`, zero polling).
     - **Internal Display Brightness:** Auto-detected `/sys/class/backlight/*` with `inotify` watching and rootless `logind` (`org.freedesktop.login1.Session.SetBrightness`) + `brightnessctl` fallback.
     - **External Monitor Brightness (`ddcutil`):** Dedicated single-threaded async worker with non-blocking startup discovery, per-bus `150 ms` debounce & value coalescing, optimistic spring UI updates, and zero overlapping I2C calls.
     - **Keyboard Backlight:** Supports `org.freedesktop.UPower.KbdBacklight` signals + `/sys/class/leds/*kbd_backlight*` (`inotify` + `logind`/`brightnessctl`), rendering discrete illuminated blocks for multi-step hardware controllers (`0..=3`, etc.).
-    - **Live Telemetry & Network Strip (sampled ONLY while Hub is open):** CPU `%`, RAM usage/total, live `↓/↑` network speed (`/proc/net/dev`), active network badge, battery %, active window, and full date.
+    - **Live Telemetry, Network Speed & System Tray Strip:** CPU `%`, RAM usage/total, live `↓/↑` network speed (`/proc/net/dev`), active network badge, native SNI **Tray** icons with hover tooltips, battery %, active window, and full date.
   - **Network Tab (On-Demand, Zero Idle Polling):**
     - Active Wi-Fi/Ethernet interface, IPv4 address, live `↓/↑` throughput, **Wi-Fi** & **Bluetooth** radio toggles, **Rescan** button, and clickable Wi-Fi network list via `nmcli`.
-  - **Settings Tab (Built-in Live Appearance & Wallpaper Panel):**
-    - One-click minimalist theme presets (`Obsidian`, `Carbon`, `Frost`, `Sand`, `Sage`), curated restrained accent swatches, live **Tint (Hue)** slider, **Surface Opacity** slider, and **Motion** feel switcher (`Snappy`, `Smooth`, `Bouncy`) — auto-saved to `config.toml`.
+  - **Calendar Tab:**
+    - Interactive Monday-first monthly calendar (`Mo–Su`) with `<`, `Today`, `>` month navigation, ISO week number subtitle, and highlighted current day. Clicking the Hub header clock jumps straight to the Calendar tab.
+  - **Alerts Tab (Notification History):**
+    - Paged notification archive (`max_history` configurable, default `30`) recording incoming notifications even while DND is active, with urgency hairlines, timestamps, per-item dismiss (`×`), **Clear All**, and an unread dot/counter badge in the compact notch and tab bar.
+  - **Settings Tab (Built-in Live Appearance, Monitor & Wallpaper Panel):**
+    - One-click minimalist theme presets (`Obsidian`, `Carbon`, `Frost`, `Sand`, `Sage`), curated restrained accent swatches, live **Tint (Hue)** slider, **Surface Opacity** slider, **Motion** feel switcher (`Snappy`, `Smooth`, `Bouncy`), **Live Monitor Selector** (`Auto` / `eDP-1` / `DP-1` / `HDMI-A-1` — rebinds instantly without restart!), and **Eyes On/Off** toggle — all auto-saved to `config.toml`.
     - Direct **Wallpaper Picker** scanning `~/Pictures/Wallpapers` + native file chooser (`Browse`) and instant non-blocking apply via `swww`, `awww`, `hyprpaper`, `swaybg`, or custom command.
 - **Transient OSD Morphs:** Automatic smooth horizontal OSD pills for volume, internal display brightness, external DDC/CI displays, and keyboard backlight.
 - **Built-in Local Control IPC (`barcrab ctl`):** Bind compositor keys directly to `barcrab` via `$XDG_RUNTIME_DIR/barcrab.sock` with zero racy shell scripts.
-- **Live Hot-Reload:** Edit `~/.config/barcrab/config.toml` (or adjust in the built-in Settings tab) and watch colors, geometry, and spring physics morph live.
+- **Live Hot-Reload:** Edit `~/.config/barcrab/config.toml` (or adjust in the built-in Settings tab) and watch colors, monitor binding, geometry, and spring physics morph live.
 
 ## Module Architecture
 
 ```text
 src/
-├── main.rs                 # Entrypoint, CLI dispatch, logging
-├── cli.rs                  # Zero-bloat CLI parser & `ctl` client
+├── lib.rs                  # Shared crate modules (zero duplication between `barcrab` & `barcrab-lock`)
+├── main.rs                 # `barcrab` CLI dispatch & daemon entrypoint
+├── bin/barcrab_lock.rs     # Standalone `barcrab-lock` binary entrypoint
+├── eyes/mod.rs             # Shared Concept B pure-white shadow-cat eye rendering engine (2x HiDPI)
+├── lock/                   # Wayland `ext-session-lock-v1` + `--preview` xdg window, async PAM, blur, choreography
+├── cli.rs                  # Zero-bloat CLI parser (`ctl`, `dodge`, `lock`)
 ├── config.rs               # TOML config schema, presets, auto-generation, inotify hot-reload
 ├── event.rs                # Unified `AppEvent` enum for `calloop`
 ├── physics.rs              # Sub-stepped damped harmonic oscillator spring engine
-├── state.rs                # State machine, 3-tab hub state, spring bank & hit-testing
-├── app.rs                  # `calloop` + `smithay-client-toolkit` Wayland host
-├── telemetry.rs            # On-demand `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, battery
-├── audio.rs                # Event-driven `pactl subscribe` output/mic/sink controller
+├── state.rs                # State machine, horizontal dodge, 5-tab hub, companion & hit-testing
+├── app.rs                  # `calloop` + `smithay-client-toolkit` Wayland host, live monitor & dodge sync
+├── telemetry.rs            # Lightweight `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, battery
+├── audio.rs                # Event-driven `pactl subscribe` + 5-band Goertzel real audio spectrum worker
 ├── network.rs              # On-demand `nmcli` / `bluetoothctl` / `rfkill` worker
 ├── wallpaper.rs            # Lazy folder scan, native file picker, `swww`/`hyprpaper`/`swaybg`
 ├── ipc/                    # Non-blocking Unix socket server inside `calloop` + protocol
-├── compositor/             # Auto-detecting `CompositorBackend` (Niri, Hyprland, generic)
+├── compositor/             # Auto-detecting `CompositorBackend` (Niri, Hyprland + cursor tracking, generic)
 ├── brightness/             # Internal sysfs, async debounced `ddcutil`, keyboard backlight
-├── dbus/                   # Single-thread `zbus`/`async-io` Notifications, MPRIS2, UPower, logind
-└── render/                 # Concave Bézier notch shell, `cosmic-text` rasterizer, monochrome widgets
+├── dbus/                   # Single-thread `zbus`/`async-io` Notifications, MPRIS2, SNI System Tray, UPower, logind
+└── render/                 # Concave Bézier notch shell, clipped `cosmic-text` rasterizer & widgets
 ```
 
 ## Installation
@@ -72,6 +100,7 @@ git clone https://github.com/mustafabayramguven/BarCrab.git
 cd BarCrab
 cargo build --release
 sudo install -Dm755 target/release/barcrab /usr/local/bin/barcrab
+sudo install -Dm755 target/release/barcrab-lock /usr/local/bin/barcrab-lock
 ```
 
 ### Enable as a `systemd` User Service
@@ -167,9 +196,20 @@ bindel = , XF86KbdBrightnessDown, exec, barcrab ctl kbd-backlight -1
 bindl  = $mainMod SHIFT, B,       exec, barcrab ctl kbd-backlight cycle
 ```
 
-## CLI Control Reference
+## CLI Control & Lockscreen Reference
 
 ```bash
+# Horizontal Dodge (bind to WM keybind or right-click the notch)
+barcrab dodge left | right | center | toggle
+barcrab ctl dodge left | right | center | toggle
+
+# Native Wayland Lockscreen (standalone `barcrab-lock` or `barcrab lock`)
+barcrab-lock                                    # Lock session (ext-session-lock-v1 + Linux PAM)
+barcrab lock --preview                          # Safe windowed preview (default password: "1234")
+barcrab-lock --windowed --preview-password test # Custom preview password
+barcrab-lock --config ~/.config/barcrab/lock.toml
+
+# Daemon Control (`barcrab ctl`)
 barcrab ctl brightness internal +5 | -5 | set 70
 barcrab ctl brightness external +5 | -5 | set 70 [--bus <N>]
 barcrab ctl brightness auto     +5 | -5 | set 70
@@ -177,7 +217,12 @@ barcrab ctl kbd-backlight       +1 | -1 | cycle | set <level>
 barcrab ctl volume              +5 | -5 | set 60 | toggle-mute | toggle-mic | cycle-sink
 barcrab ctl toggle-hub
 barcrab ctl open-network
+barcrab ctl open-calendar
+barcrab ctl open-notifications
+barcrab ctl clear-notifications
 barcrab ctl open-settings
+barcrab ctl set-output          DP-1 | eDP-1 | auto
+barcrab ctl poke
 barcrab ctl dnd                 toggle | on | off
 barcrab ctl reload
 barcrab ctl status
@@ -185,15 +230,22 @@ barcrab ctl status
 
 ## Configuration
 
-On first launch, BarCrab automatically creates `~/.config/barcrab/config.toml` (see [`contrib/config.toml`](contrib/config.toml)). Saving changes hot-reloads colors, dimensions, modules, and spring presets live without restarting.
+On first launch, BarCrab automatically creates `~/.config/barcrab/config.toml` (see [`contrib/config.toml`](contrib/config.toml)) and `barcrab-lock` creates `~/.config/barcrab/lock.toml` (see [`contrib/lock.toml`](contrib/lock.toml); an embedded `[lock]` table inside `config.toml` is also supported as a fallback). Saving changes hot-reloads colors, monitor binding, dimensions, modules, and spring presets live without restarting.
 
-Key sections:
+Key sections (`config.toml`):
 - `[appearance]` — RGBA hex colors, font family/size, bottom corner radius, concave wing curve size.
-- `[geometry]` — Dimensions for compact, expanded hub, notification, and OSD states; `exclusive_zone`, `layer`, optional target `output`, and hover dwell/close timings.
+- `[geometry]` — Dimensions for compact, expanded hub, notification, and OSD states; `exclusive_zone`, `layer`, optional target `output`, `dodge_mode` (`"away_and_center"` | `"cycle"`), `dodge_edge_padding`, and hover dwell/close timings.
 - `[animation]` — `preset` (`"snappy"`, `"smooth"`, `"bouncy"`) plus optional custom `stiffness` and `damping`.
-- `[notifications]` — Enable/disable daemon, default timeout, `max_body_lines`, urgency colors, and `dnd_on_startup`.
+- `[notifications]` — Enable/disable daemon, default timeout, `max_body_lines`, `max_history` (default `30`), urgency colors, and `dnd_on_startup`.
 - `[brightness]` — Internal backlight toggle/override, `ddcutil` debounce (`150 ms`), step size, extra flags (`--noverify`, `--sleep-multiplier`), manual `[[brightness.external_displays]]`, and keyboard backlight settings.
-- `[modules]` — Toggle individual modules, `strftime` clock/date formats, equalizer animation toggle, and OSD timeout.
+- `[companion]` — Concept B pure-white shadow-cat eyes (`enabled`, `track_cursor`, `blink`, `ask_questions`, `question_interval_secs`).
+- `[modules]` — Toggle individual modules (`workspaces`, `min_workspaces`, `tray`, `audio_visualizer`, `media`, `network`, `battery`, `telemetry`), `strftime` clock/date formats, and OSD timeout.
+
+Key sections (`lock.toml`):
+- `[general]` — `hide_cursor`, `grace_seconds`, `ignore_empty_input`, `pam_service` (`"barcrab-lock"` with automatic `"login"` fallback), `primary_output`, `show_clock_on_secondary`.
+- `[background]` — `mode` (`"solid"` | `"image"` | `"screenshot_blur"`), `color`, `image_path`, `blur_radius`, `dim_opacity`.
+- `[eyes]` — `enabled`, `scale`, `color`, `pupil_color`, `sneaky_peek`, `sneaky_peek_delay_ms`.
+- `[clock]`, `[date]`, `[input_field]` — Typography, pill geometry, focus/error border colors, placeholder, fail message, and `caps_lock_warning`.
 
 ## License
 

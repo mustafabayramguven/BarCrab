@@ -3,10 +3,12 @@
 //! Tracks default sink volume/mute, microphone mute, and active output device label,
 //! and supports non-blocking volume/mute, mic-mute, and output sink cycling.
 
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
 
 use calloop::channel::Sender;
 use tracing::{debug, info, warn};
@@ -28,18 +30,29 @@ pub struct AudioController {
 }
 
 impl AudioController {
-    /// Start the reactive `pactl subscribe` listener and non-blocking command worker.
-    pub fn start(event_tx: Sender<AppEvent>) -> Self {
+    /// Start the reactive `pactl subscribe` listener, non-blocking command worker,
+    /// and (when `enable_visualizer` is true) the real-time 5-band spectrum analyzer.
+    pub fn start(event_tx: Sender<AppEvent>, enable_visualizer: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCmd>();
+        let sink_changed = Arc::new(AtomicBool::new(false));
 
         let sub_tx = event_tx.clone();
+        let sub_flag = Arc::clone(&sink_changed);
         let _ = thread::Builder::new()
             .name("barcrab-audio-sub".into())
-            .spawn(move || run_pactl_subscriber(sub_tx));
+            .spawn(move || run_pactl_subscriber(sub_tx, sub_flag));
 
         let _ = thread::Builder::new()
             .name("barcrab-audio-cmd".into())
             .spawn(move || run_audio_commands(cmd_rx));
+
+        if enable_visualizer {
+            let vis_tx = event_tx;
+            let vis_flag = sink_changed;
+            let _ = thread::Builder::new()
+                .name("barcrab-audio-vis".into())
+                .spawn(move || run_audio_visualizer(vis_tx, vis_flag));
+        }
 
         Self { cmd_tx }
     }
@@ -153,7 +166,7 @@ struct AudioSnapshot {
     sink_label: String,
 }
 
-fn run_pactl_subscriber(tx: Sender<AppEvent>) {
+fn run_pactl_subscriber(tx: Sender<AppEvent>, sink_changed: Arc<AtomicBool>) {
     let mut last_state: Option<AudioSnapshot> = None;
     if let Some(snap) = query_audio_snapshot() {
         let _ = tx.send(AppEvent::AudioChanged {
@@ -199,9 +212,18 @@ fn run_pactl_subscriber(tx: Sender<AppEvent>) {
                 break;
             }
             Ok(_) => {
+                if line.to_ascii_lowercase().contains("on server") {
+                    sink_changed.store(true, Ordering::Relaxed);
+                }
                 if is_relevant_pactl_event(&line) {
                     if let Some(snap) = query_audio_snapshot() {
                         if last_state.as_ref() != Some(&snap) {
+                            if last_state
+                                .as_ref()
+                                .is_some_and(|prev| prev.sink_label != snap.sink_label)
+                            {
+                                sink_changed.store(true, Ordering::Relaxed);
+                            }
                             let show_osd = last_state.as_ref().is_some_and(|prev| {
                                 prev.volume != snap.volume || prev.muted != snap.muted
                             });
@@ -312,6 +334,202 @@ pub fn parse_pactl_mute(output: &str) -> bool {
     output.to_ascii_lowercase().contains("yes")
 }
 
+// --- Real-time 5-band PipeWire/PulseAudio spectrum analyzer (zero extra crates, < 5 µs/frame) ---
+
+const VIS_SAMPLE_RATE: f32 = 8000.0;
+const VIS_WINDOW_SAMPLES: usize = 256; // 32 ms per frame (~31 Hz)
+const VIS_BAND_FREQS: [f32; 5] = [95.0, 250.0, 640.0, 1500.0, 3100.0];
+
+fn resolve_monitor_device() -> String {
+    if let Ok(out) = Command::new("pactl")
+        .arg("get-default-sink")
+        .env("LC_ALL", "C")
+        .output()
+    {
+        if out.status.success() {
+            let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !sink.is_empty() {
+                return format!("{sink}.monitor");
+            }
+        }
+    }
+    "@DEFAULT_MONITOR@".into()
+}
+
+fn spawn_pcm_monitor(device: &str) -> Option<Child> {
+    if let Ok(child) = Command::new("parec")
+        .args([
+            "--device",
+            device,
+            "--format=s16le",
+            "--channels=1",
+            "--rate=8000",
+            "--latency-msec=32",
+            "--raw",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        return Some(child);
+    }
+
+    Command::new("pw-record")
+        .args([
+            "--target=@DEFAULT_MONITOR@",
+            "--format=s16",
+            "--channels=1",
+            "--rate=8000",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Compute 5 normalized frequency-band energies `[0.0..=1.0]` using Goertzel DFT on `samples`.
+/// Returns `(bands, rms)` so callers can gate silence cleanly.
+pub fn compute_spectrum_bands(samples: &[f32], sample_rate: f32, env: &mut f32) -> ([f32; 5], f32) {
+    if samples.is_empty() {
+        return ([0.0; 5], 0.0);
+    }
+    let n = samples.len() as f32;
+    let mut sum_sq = 0.0_f32;
+    for &s in samples {
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / n).sqrt();
+
+    // Adaptive AGC envelope: fast attack on loud beats, gentle decay on quiet passages
+    if rms > *env {
+        *env = *env * 0.45 + rms * 0.55;
+    } else {
+        *env = (*env * 0.96 + rms * 0.04).max(0.015);
+    }
+    let norm = (*env).max(0.015);
+
+    // Subtle frequency tilt compensating natural pink-noise music rolloff
+    let weights = [0.88_f32, 1.0, 1.18, 1.45, 1.75];
+    let mut out = [0.0_f32; 5];
+
+    for (i, (&freq, &w_gain)) in VIS_BAND_FREQS.iter().zip(weights.iter()).enumerate() {
+        let omega = std::f32::consts::TAU * freq / sample_rate;
+        let coeff = 2.0 * omega.cos();
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        // Apply lightweight Hann window while evaluating Goertzel recurrence
+        for (idx, &x) in samples.iter().enumerate() {
+            let win = 0.5 - 0.5 * (std::f32::consts::TAU * idx as f32 / n).cos();
+            let s0 = x * win + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+        let mag = (power.sqrt() / (n * 0.35)) * w_gain;
+        let scaled = (mag / (norm * 2.2)).clamp(0.0, 1.0);
+        out[i] = scaled.powf(0.68);
+    }
+    (out, rms)
+}
+
+fn run_audio_visualizer(tx: Sender<AppEvent>, sink_changed: Arc<AtomicBool>) {
+    let mut consecutive_failures = 0u32;
+
+    loop {
+        sink_changed.store(false, Ordering::Relaxed);
+        let device = resolve_monitor_device();
+        let Some(mut child) = spawn_pcm_monitor(&device) else {
+            info!("Neither `parec` nor `pw-record` found; using fallback equalizer animation");
+            return;
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+
+        let mut raw = [0u8; VIS_WINDOW_SAMPLES * 2];
+        let mut samples = [0.0_f32; VIS_WINDOW_SAMPLES];
+        let mut smoothed = [0.0_f32; 5];
+        let mut env = 0.04_f32;
+        let mut active = false;
+        let mut silent_frames = 0u32;
+        let mut received_any = false;
+
+        loop {
+            if sink_changed.swap(false, Ordering::Relaxed) {
+                debug!("Default audio sink changed; reconnecting spectrum monitor");
+                break;
+            }
+            if stdout.read_exact(&mut raw).is_err() {
+                break;
+            }
+            received_any = true;
+            for (i, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let v = i16::from_le_bytes(*chunk);
+                samples[i] = v as f32 / 32768.0;
+            }
+
+            let (bands, rms) = compute_spectrum_bands(&samples, VIS_SAMPLE_RATE, &mut env);
+            if rms < 0.0018 {
+                silent_frames = silent_frames.saturating_add(1);
+                if active && silent_frames >= 12 {
+                    active = false;
+                    smoothed = [0.0; 5];
+                    let _ = tx.send(AppEvent::AudioSpectrum {
+                        bands: [0.0; 5],
+                        active: false,
+                    });
+                } else if active {
+                    for s in &mut smoothed {
+                        *s *= 0.72;
+                    }
+                    let _ = tx.send(AppEvent::AudioSpectrum {
+                        bands: smoothed,
+                        active: true,
+                    });
+                }
+            } else {
+                silent_frames = 0;
+                active = true;
+                for (s, &target) in smoothed.iter_mut().zip(bands.iter()) {
+                    // Punchy attack, silky decay
+                    let alpha = if target > *s { 0.62 } else { 0.30 };
+                    *s += (target - *s) * alpha;
+                }
+                let _ = tx.send(AppEvent::AudioSpectrum {
+                    bands: smoothed,
+                    active: true,
+                });
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        if active {
+            let _ = tx.send(AppEvent::AudioSpectrum {
+                bands: [0.0; 5],
+                active: false,
+            });
+        }
+
+        if received_any {
+            consecutive_failures = 0;
+            thread::sleep(Duration::from_millis(350));
+        } else {
+            consecutive_failures += 1;
+            if consecutive_failures >= 5 {
+                debug!("Audio spectrum monitor unavailable after retries; stopping worker");
+                return;
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +545,27 @@ mod tests {
         assert!(!is_relevant_pactl_event(
             "Event 'change' on sink-input #12\n"
         ));
+    }
+
+    #[test]
+    fn goertzel_detects_target_frequency_band() {
+        // 1500 Hz pure sine should peak strongly in band index 3 (1500 Hz)
+        let mut samples = [0.0_f32; VIS_WINDOW_SAMPLES];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = (std::f32::consts::TAU * 1500.0 * i as f32 / VIS_SAMPLE_RATE).sin() * 0.5;
+        }
+        let mut env = 0.05;
+        let (bands, rms) = compute_spectrum_bands(&samples, VIS_SAMPLE_RATE, &mut env);
+        assert!(rms > 0.3);
+        assert!(
+            bands[3] > bands[0] && bands[3] > bands[1] && bands[3] > bands[4],
+            "expected band 3 to peak for 1500 Hz tone, got {bands:?}"
+        );
+
+        // Silence produces near-zero RMS and zero energy
+        let silent = [0.0_f32; VIS_WINDOW_SAMPLES];
+        let (z_bands, z_rms) = compute_spectrum_bands(&silent, VIS_SAMPLE_RATE, &mut env);
+        assert!(z_rms < 1e-6);
+        assert!(z_bands.iter().all(|&b| b < 1e-5));
     }
 }

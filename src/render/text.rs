@@ -6,7 +6,7 @@
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
-use tiny_skia::{Color, PixmapMut};
+use tiny_skia::{Color, Mask, PixmapMut};
 
 /// Styling options for drawing text runs.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +68,34 @@ impl TextRenderer {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
         }
+    }
+
+    /// Pick the cleanest installed sans-serif UI font family so large numeric clocks never
+    /// fall back to color-emoji keycap bitmaps (e.g. `Noto Color Emoji`).
+    pub fn pick_preferred_sans_family(&mut self) -> String {
+        const PREFERRED: &[&str] = &[
+            "Inter",
+            "SF Pro Display",
+            "Adwaita Sans",
+            "Cantarell",
+            "Ubuntu",
+            "Noto Sans",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "FreeSans",
+        ];
+        let db = self.font_system.db();
+        for &wanted in PREFERRED {
+            let found = db.faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            });
+            if found {
+                return wanted.to_string();
+            }
+        }
+        "sans-serif".to_string()
     }
 
     fn resolve_family(name: &str) -> Family<'_> {
@@ -135,9 +163,11 @@ impl TextRenderer {
         out
     }
 
-    /// Draw text with top-left logical position `(x, y)` directly into `pixmap` at HiDPI `scale`.
+    /// Draw text with top-left logical position `(x, y)` directly into `pixmap` at HiDPI `scale`,
+    /// optionally clipped to `clip` (e.g. the animated notch silhouette mask).
     ///
     /// Returns `(rendered_logical_width, rendered_logical_height)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
         pixmap: &mut PixmapMut<'_>,
@@ -146,6 +176,7 @@ impl TextRenderer {
         y: f32,
         scale: f32,
         style: &TextStyle<'_>,
+        clip: Option<&Mask>,
     ) -> (f32, f32) {
         if text.is_empty() || style.color.alpha() <= 0.004 {
             return (0.0, 0.0);
@@ -194,6 +225,9 @@ impl TextRenderer {
 
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
+        let clip_data = clip
+            .filter(|m| m.width() == pixmap.width() && m.height() == pixmap.height())
+            .map(Mask::data);
         let data = pixmap.data_mut();
 
         let mut max_line_w_px = 0.0_f32;
@@ -243,14 +277,19 @@ impl TextRenderer {
                                 if cov == 0 {
                                     continue;
                                 }
-                                let a = (cov as f32 / 255.0) * base_alpha;
-                                blend_premul_pixel(
-                                    &mut data[(row_off + px as usize) * 4..][..4],
-                                    sr,
-                                    sg,
-                                    sb,
-                                    a,
-                                );
+                                let pixel_idx = row_off + px as usize;
+                                let mask_a = match clip_data {
+                                    Some(m) => {
+                                        let mc = m[pixel_idx];
+                                        if mc == 0 {
+                                            continue;
+                                        }
+                                        mc as f32 / 255.0
+                                    }
+                                    None => 1.0,
+                                };
+                                let a = (cov as f32 / 255.0) * base_alpha * mask_a;
+                                blend_premul_pixel(&mut data[pixel_idx * 4..][..4], sr, sg, sb, a);
                             }
                         }
                     }
@@ -275,14 +314,19 @@ impl TextRenderer {
                                 if ca == 0 {
                                     continue;
                                 }
-                                let a = (ca as f32 / 255.0) * base_alpha;
-                                blend_premul_pixel(
-                                    &mut data[(row_off + px as usize) * 4..][..4],
-                                    cr,
-                                    cg,
-                                    cb,
-                                    a,
-                                );
+                                let pixel_idx = row_off + px as usize;
+                                let mask_a = match clip_data {
+                                    Some(m) => {
+                                        let mc = m[pixel_idx];
+                                        if mc == 0 {
+                                            continue;
+                                        }
+                                        mc as f32 / 255.0
+                                    }
+                                    None => 1.0,
+                                };
+                                let a = (ca as f32 / 255.0) * base_alpha * mask_a;
+                                blend_premul_pixel(&mut data[pixel_idx * 4..][..4], cr, cg, cb, a);
                             }
                         }
                     }
@@ -307,14 +351,19 @@ impl TextRenderer {
                                 if cov == 0 {
                                     continue;
                                 }
-                                let a = (cov as f32 / 255.0) * base_alpha;
-                                blend_premul_pixel(
-                                    &mut data[(row_off + px as usize) * 4..][..4],
-                                    sr,
-                                    sg,
-                                    sb,
-                                    a,
-                                );
+                                let pixel_idx = row_off + px as usize;
+                                let mask_a = match clip_data {
+                                    Some(m) => {
+                                        let mc = m[pixel_idx];
+                                        if mc == 0 {
+                                            continue;
+                                        }
+                                        mc as f32 / 255.0
+                                    }
+                                    None => 1.0,
+                                };
+                                let a = (cov as f32 / 255.0) * base_alpha * mask_a;
+                                blend_premul_pixel(&mut data[pixel_idx * 4..][..4], sr, sg, sb, a);
                             }
                         }
                     }
@@ -327,7 +376,8 @@ impl TextRenderer {
         (logical_w, logical_h)
     }
 
-    /// Draw text vertically centered inside `[y, y + box_h]` at logical `x`.
+    /// Draw text vertically centered inside `[y, y + box_h]` at logical `x`,
+    /// optionally clipped to `clip`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_centered_y(
         &mut self,
@@ -338,11 +388,18 @@ impl TextRenderer {
         box_h: f32,
         scale: f32,
         style: &TextStyle<'_>,
+        clip: Option<&Mask>,
     ) -> f32 {
         let line_h = style.font_size * 1.32;
         let top = y + (box_h - line_h) * 0.5;
-        let (w, _) = self.draw_text(pixmap, text, x, top, scale, style);
+        let (w, _) = self.draw_text(pixmap, text, x, top, scale, style, clip);
         w
+    }
+}
+
+impl Default for TextRenderer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

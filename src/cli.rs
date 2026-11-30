@@ -3,22 +3,27 @@
 use std::path::PathBuf;
 
 use crate::ipc::protocol::{
-    BrightnessTarget, ControlRequest, DndAction, KbdBacklightAction, ValueChange, VolumeAction,
+    BrightnessTarget, ControlRequest, DndAction, DodgeAction, KbdBacklightAction, ValueChange,
+    VolumeAction,
 };
+use crate::lock::{parse_lock_flags, LockCliOptions};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliAction {
     RunDaemon { config_path: Option<PathBuf> },
+    RunLock(LockCliOptions),
     Control(ControlRequest),
     PrintHelp,
     PrintVersion,
 }
 
-pub const HELP_TEXT: &str = r#"BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
+pub const HELP_TEXT: &str = r#"BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch & Lockscreen
 
 USAGE:
   barcrab [OPTIONS]
   barcrab ctl <COMMAND>
+  barcrab dodge <left | right | center | toggle>
+  barcrab lock [--preview | --windowed] [--preview-password <PASS>] [-c <LOCK_TOML>]
 
 OPTIONS:
   -c, --config <PATH>    Use a custom config.toml path
@@ -31,9 +36,15 @@ CONTROL COMMANDS (`barcrab ctl`):
   brightness auto      <+N | -N | set N>
   kbd-backlight        <+N | -N | cycle | set N>
   volume               <+N | -N | set N | toggle-mute | toggle-mic | cycle-sink>
+  dodge                <left | right | center | toggle>
   toggle-hub
   open-network
+  open-calendar
+  open-notifications
+  clear-notifications
   open-settings
+  set-output           <MONITOR | auto>
+  poke
   dnd                  <toggle | on | off>
   reload
   status
@@ -56,6 +67,8 @@ where
         "-h" | "--help" | "help" => return Ok(CliAction::PrintHelp),
         "-v" | "--version" | "version" => return Ok(CliAction::PrintVersion),
         "ctl" => return parse_ctl(&args[1..]).map(CliAction::Control),
+        "dodge" => return parse_dodge(&args[1..]).map(CliAction::Control),
+        "lock" => return parse_lock_flags(&args[1..]).map(CliAction::RunLock),
         _ => {}
     }
 
@@ -93,16 +106,43 @@ fn parse_ctl(args: &[&str]) -> Result<ControlRequest, String> {
         "brightness" => parse_brightness(rest),
         "kbd-backlight" | "kbd" => parse_kbd(rest),
         "volume" | "audio" => parse_volume(rest),
+        "dodge" => parse_dodge(rest),
         "toggle-hub" | "hub" => Ok(ControlRequest::ToggleHub),
         "open-network" | "network" => Ok(ControlRequest::OpenNetwork),
+        "open-calendar" | "calendar" => Ok(ControlRequest::OpenCalendar),
+        "open-notifications" | "notifications" | "alerts" => Ok(ControlRequest::OpenNotifications),
+        "clear-notifications" => Ok(ControlRequest::ClearNotifications),
         "open-settings" | "settings" => Ok(ControlRequest::OpenSettings),
+        "set-output" | "output" | "monitor" => {
+            let Some(&name) = rest.first() else {
+                return Err("Expected monitor connector name (e.g. `DP-1`, `eDP-1`) or `auto`".into());
+            };
+            let output = if name.eq_ignore_ascii_case("auto") {
+                String::new()
+            } else {
+                name.to_string()
+            };
+            Ok(ControlRequest::SetOutput { output })
+        }
+        "poke" => Ok(ControlRequest::PokeCompanion),
         "dnd" => parse_dnd(rest),
         "reload" => Ok(ControlRequest::Reload),
         "status" => Ok(ControlRequest::Status),
         other => Err(format!(
-            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, toggle-hub, open-network, open-settings, dnd, reload, status."
+            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, dodge, toggle-hub, open-network, open-calendar, open-notifications, clear-notifications, open-settings, set-output, poke, dnd, reload, status."
         )),
     }
+}
+
+fn parse_dodge(args: &[&str]) -> Result<ControlRequest, String> {
+    let action = match args {
+        [] | ["toggle"] => DodgeAction::Toggle,
+        ["left"] => DodgeAction::Left,
+        ["right"] => DodgeAction::Right,
+        ["center"] => DodgeAction::Center,
+        _ => return Err("Expected dodge action: `left`, `right`, `center`, or `toggle`".into()),
+    };
+    Ok(ControlRequest::Dodge { action })
 }
 
 fn parse_brightness(args: &[&str]) -> Result<ControlRequest, String> {
@@ -311,6 +351,61 @@ mod tests {
         assert_eq!(
             parse_args(["barcrab", "ctl", "toggle-hub"]).unwrap(),
             CliAction::Control(ControlRequest::ToggleHub)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "open-calendar"]).unwrap(),
+            CliAction::Control(ControlRequest::OpenCalendar)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "open-notifications"]).unwrap(),
+            CliAction::Control(ControlRequest::OpenNotifications)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "clear-notifications"]).unwrap(),
+            CliAction::Control(ControlRequest::ClearNotifications)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "set-output", "DP-1"]).unwrap(),
+            CliAction::Control(ControlRequest::SetOutput {
+                output: "DP-1".into()
+            })
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "set-output", "auto"]).unwrap(),
+            CliAction::Control(ControlRequest::SetOutput {
+                output: String::new()
+            })
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "poke"]).unwrap(),
+            CliAction::Control(ControlRequest::PokeCompanion)
+        );
+        assert_eq!(
+            parse_args(["barcrab", "dodge", "left"]).unwrap(),
+            CliAction::Control(ControlRequest::Dodge {
+                action: DodgeAction::Left,
+            })
+        );
+        assert_eq!(
+            parse_args(["barcrab", "ctl", "dodge", "toggle"]).unwrap(),
+            CliAction::Control(ControlRequest::Dodge {
+                action: DodgeAction::Toggle,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "barcrab",
+                "lock",
+                "--preview",
+                "--preview-password",
+                "kedi42"
+            ])
+            .unwrap(),
+            CliAction::RunLock(LockCliOptions {
+                preview: true,
+                preview_password: "kedi42".into(),
+                ..LockCliOptions::default()
+            })
         );
     }
 }
