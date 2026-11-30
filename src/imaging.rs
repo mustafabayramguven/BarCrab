@@ -49,7 +49,7 @@ fn decode_jpeg(bytes: &[u8], target_dim: u32) -> Option<Rgba> {
             if data.len() < n * 3 {
                 return None;
             }
-            for (i, px) in data.chunks_exact(3).take(n).enumerate() {
+            for (i, px) in data.as_chunks::<3>().0.iter().take(n).enumerate() {
                 out[i * 4..i * 4 + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -59,13 +59,13 @@ fn decode_jpeg(bytes: &[u8], target_dim: u32) -> Option<Rgba> {
             }
         }
         jpeg_decoder::PixelFormat::L16 => {
-            for (i, px) in data.chunks_exact(2).take(n).enumerate() {
+            for (i, px) in data.as_chunks::<2>().0.iter().take(n).enumerate() {
                 let l = px[0];
                 out[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
-            for (i, px) in data.chunks_exact(4).take(n).enumerate() {
+            for (i, px) in data.as_chunks::<4>().0.iter().take(n).enumerate() {
                 let k = 255 - u16::from(px[3]);
                 let c = |v: u8| ((255 - u16::from(v)) * k / 255) as u8;
                 out[i * 4..i * 4 + 4].copy_from_slice(&[c(px[0]), c(px[1]), c(px[2]), 255]);
@@ -322,8 +322,8 @@ mod tests {
     #[test]
     fn chameleon_accent_has_contrast_and_surface_is_dark() {
         let mut img = solid(40, 40, [30, 60, 40]);
-        for px in img.pixels.chunks_exact_mut(4).take(300) {
-            px.copy_from_slice(&[140, 190, 110, 255]);
+        for px in img.pixels.as_chunks_mut::<4>().0.iter_mut().take(300) {
+            *px = [140, 190, 110, 255];
         }
         let (accent, surface, sw) = chameleon_palette(&img).expect("palette");
         assert!(contrast(accent, surface) >= 4.5);
