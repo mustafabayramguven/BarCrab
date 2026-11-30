@@ -17,7 +17,7 @@ use tiny_skia::{
 };
 
 use crate::config::with_alpha;
-use crate::eyes::draw_cat_eyes_posed;
+use crate::eyes::{crab_eye_reach, draw_crab_eyes};
 use crate::lock::config::LockConfig;
 use crate::lock::state::{LockEyePhase, LockState, LookSide};
 use crate::render::text::{TextRenderer, TextStyle};
@@ -91,7 +91,7 @@ impl LockRenderer {
         let eye_scale = state.springs.eye_scale.current.clamp(0.9, 10.5);
         let eye_cy = (logical_h * state.springs.eye_y_frac.current).max(24.0);
 
-        // 2. Shared Concept B pure-white shadow-cat eyes!
+        // 2. Shared Concept D crab eyes, wandering around the lock stage while idle
         if state.config.eyes.enabled {
             let pose = state.to_eye_pose();
             let style = state.eye_style();
@@ -101,8 +101,19 @@ impl LockRenderer {
             } else {
                 1.0
             };
-            draw_cat_eyes_posed(
-                pixmap, cx, eye_cy, eye_scale, &pose, &style, eye_alpha, s, None,
+            let wander_x = state.springs.wander_x.current.clamp(-1.2, 1.2) * logical_w * 0.30;
+            let wander_y = state.springs.wander_y.current.clamp(-1.2, 1.2) * logical_h * 0.05;
+            let socket_y = eye_cy + wander_y + crab_eye_reach(eye_scale);
+            let _ = draw_crab_eyes(
+                pixmap,
+                cx + wander_x,
+                socket_y,
+                eye_scale,
+                &pose,
+                &style,
+                eye_alpha,
+                s,
+                None,
             );
         }
 

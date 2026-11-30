@@ -676,7 +676,7 @@ pub fn argb32_to_premul_rgba_resized(
     Some(downscale_premul_rgba(w, h, rgba, max_dim))
 }
 
-fn downscale_premul_rgba(w: u32, h: u32, pixels: Vec<u8>, max_dim: u32) -> TrayIconRgba {
+pub fn downscale_premul_rgba(w: u32, h: u32, pixels: Vec<u8>, max_dim: u32) -> TrayIconRgba {
     if w <= max_dim && h <= max_dim {
         return TrayIconRgba {
             width: w,

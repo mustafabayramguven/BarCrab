@@ -34,6 +34,10 @@ pub struct MediaState {
     pub position_us: i64,
     /// Total track length in microseconds (0 if unknown / live stream).
     pub length_us: i64,
+    /// `mpris:artUrl` (`file://…` or `http(s)://…`), empty if none.
+    pub art_url: String,
+    /// `mpris:trackid` object path (needed for `SetPosition`).
+    pub track_id: String,
 }
 
 impl MediaState {
@@ -248,4 +252,22 @@ pub enum AppEvent {
 
     /// Wallpaper applied via swww/awww/hyprpaper/swaybg/custom command.
     WallpaperApplied { path: String, status: String },
+
+    /// Spotlight `.desktop` application index scanned on a worker thread.
+    AppsScanned(Vec<crate::launcher::desktop::DesktopEntry>),
+    /// Album art fetched + decoded + downscaled on a worker thread.
+    AlbumArtLoaded {
+        url: String,
+        image: Option<TrayIconRgba>,
+        dominant: Option<[u8; 3]>,
+    },
+    /// Chameleon palette extracted from the wallpaper (`accent`, `surface`) as RGB.
+    ChameleonPalette {
+        path: String,
+        accent: [u8; 3],
+        surface: [u8; 3],
+        swatches: Vec<[u8; 3]>,
+    },
+    /// New text selection read from the Wayland clipboard (data-control).
+    ClipboardText(String),
 }

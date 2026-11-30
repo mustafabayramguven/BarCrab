@@ -116,6 +116,14 @@ pub enum HitAction {
     HistoryClearAll,
     // Notification
     NotificationPrimary,
+    // Spotlight launcher
+    LauncherTab(crate::launcher::LauncherTab),
+    LauncherRow(usize),
+    // Quick tools & media
+    ToggleCaffeine,
+    ToggleTimer,
+    OpenLauncherTab(crate::launcher::LauncherTab),
+    MediaSeek { x: f32, w: f32 },
 }
 
 /// Registered interactive hit region populated during frame layout.
@@ -134,6 +142,7 @@ pub enum DragTarget {
     KbdBacklight { x: f32, w: f32 },
     AccentHue { x: f32, w: f32 },
     BgOpacity { x: f32, w: f32 },
+    MediaSeek { x: f32, w: f32 },
 }
 
 /// Transient OSD display payload.
@@ -152,6 +161,108 @@ pub enum NotchMode {
     Notification,
     ExpandedHub,
     TransientOsd(OsdKind),
+    /// Spotlight / command palette: the crab opens its mouth.
+    Launcher,
+}
+
+/// Pomodoro / countdown timer kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerKind {
+    Focus,
+    Break,
+    Countdown,
+}
+
+/// A running timer shown as a live pill in the compact notch.
+#[derive(Debug, Clone)]
+pub struct TimerState {
+    pub kind: TimerKind,
+    pub started: Instant,
+    pub total: Duration,
+}
+
+impl TimerState {
+    pub fn remaining(&self) -> Duration {
+        self.total.saturating_sub(self.started.elapsed())
+    }
+
+    /// Remaining fraction `1.0 → 0.0`.
+    pub fn fraction_left(&self) -> f32 {
+        let total = self.total.as_secs_f32().max(0.001);
+        (self.remaining().as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+
+    /// `MM:SS` (or `H:MM:SS`) label.
+    pub fn label(&self) -> String {
+        format_duration_clock(self.remaining())
+    }
+}
+
+/// `MM:SS` / `H:MM:SS` formatting for timers and caffeine.
+pub fn format_duration_clock(d: Duration) -> String {
+    let secs = d.as_secs() + u64::from(d.subsec_millis() > 0);
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Caffeine (idle inhibit) state: `until = None` means "until toggled off".
+#[derive(Debug, Clone, Copy)]
+pub struct CaffeineState {
+    pub since: Instant,
+    pub until: Option<Instant>,
+}
+
+impl CaffeineState {
+    /// Minute-resolution label (`∞`, `45 dk`, `2 sa`) so the pill only redraws every 30 s.
+    pub fn label(&self) -> String {
+        match self.until {
+            Some(t) => {
+                let mins = t
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .div_ceil(60);
+                if mins >= 120 {
+                    format!("{} sa", mins / 60)
+                } else {
+                    format!("{mins} dk")
+                }
+            }
+            None => "∞".into(),
+        }
+    }
+}
+
+/// Downscaled album cover + its dominant color.
+#[derive(Debug, Clone)]
+pub struct AlbumArt {
+    pub url: String,
+    pub image: crate::event::TrayIconRgba,
+    pub dominant: tiny_skia::Color,
+}
+
+/// Chameleon palette extracted from the wallpaper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChameleonColors {
+    pub accent: tiny_skia::Color,
+    pub surface: tiny_skia::Color,
+}
+
+/// Extra expressive modifiers for the crab eyes derived from live state
+/// (caffeine, power-menu worry, timer celebration, Spotlight focus).
+#[derive(Debug, Clone, Copy)]
+pub struct EyeMood {
+    pub stalk_extend: f32,
+    pub worried: f32,
+    pub happy: f32,
+    pub pupil_scale: f32,
+    pub splay_deg: f32,
+    pub tilt_deg: f32,
+    pub look_x_override: Option<f32>,
+    pub look_y_override: Option<f32>,
 }
 
 /// Horizontal dock position along the top screen edge (driven by right-click dodge or IPC).
@@ -226,6 +337,13 @@ pub struct NotchSprings {
     pub eye_sleepy: Spring,
     pub ram_level: Spring,
     pub cpu_level: Spring,
+    pub launcher_opacity: Spring,
+    pub claw_snap: Spring,
+    pub claw_y: Spring,
+    pub eye_happy: Spring,
+    pub eye_worried: Spring,
+    pub eye_alert: Spring,
+    pub theme_mix: Spring,
     pub eq_bars: [Spring; 5],
     pub external_brightness: Vec<(u8, Spring)>,
 }
@@ -258,6 +376,13 @@ impl NotchSprings {
             eye_sleepy: Spring::normalized(0.0, crit),
             ram_level: Spring::normalized(0.0, crit),
             cpu_level: Spring::normalized(0.0, crit),
+            launcher_opacity: Spring::normalized(0.0, crit),
+            claw_snap: Spring::normalized(0.0, brisk),
+            claw_y: Spring::new(0.0, brisk),
+            eye_happy: Spring::normalized(0.0, crit),
+            eye_worried: Spring::normalized(0.0, crit),
+            eye_alert: Spring::normalized(0.0, crit),
+            theme_mix: Spring::normalized(1.0, SpringParams::new(60.0, 15.5)),
             eq_bars: [
                 Spring::normalized(0.0, brisk),
                 Spring::normalized(0.0, brisk),
@@ -295,6 +420,12 @@ impl NotchSprings {
         self.eye_sleepy.set_params(crit);
         self.ram_level.set_params(crit);
         self.cpu_level.set_params(crit);
+        self.launcher_opacity.set_params(crit);
+        self.claw_snap.set_params(brisk);
+        self.claw_y.set_params(brisk);
+        self.eye_happy.set_params(crit);
+        self.eye_worried.set_params(crit);
+        self.eye_alert.set_params(crit);
         for bar in &mut self.eq_bars {
             bar.set_params(brisk);
         }
@@ -327,6 +458,13 @@ impl NotchSprings {
         moving |= self.eye_sleepy.advance(dt);
         moving |= self.ram_level.advance(dt);
         moving |= self.cpu_level.advance(dt);
+        moving |= self.launcher_opacity.advance(dt);
+        moving |= self.claw_snap.advance(dt);
+        moving |= self.claw_y.advance(dt);
+        moving |= self.eye_happy.advance(dt);
+        moving |= self.eye_worried.advance(dt);
+        moving |= self.eye_alert.advance(dt);
+        moving |= self.theme_mix.advance(dt);
         for bar in &mut self.eq_bars {
             moving |= bar.advance(dt);
         }
@@ -358,6 +496,13 @@ impl NotchSprings {
             || self.eye_sleepy.is_moving()
             || self.ram_level.is_moving()
             || self.cpu_level.is_moving()
+            || self.launcher_opacity.is_moving()
+            || self.claw_snap.is_moving()
+            || self.claw_y.is_moving()
+            || self.eye_happy.is_moving()
+            || self.eye_worried.is_moving()
+            || self.eye_alert.is_moving()
+            || self.theme_mix.is_moving()
             || self.eq_bars.iter().any(Spring::is_moving)
             || self.external_brightness.iter().any(|(_, s)| s.is_moving())
     }
@@ -401,6 +546,9 @@ pub struct NotchState {
     pub hovered_action: Option<HitAction>,
     pub drag_target: Option<DragTarget>,
     pub hit_regions: Vec<HitRegion>,
+    /// Logical rects of crab appendages painted outside the shell (hanging eyes, arms)
+    /// — merged into the damage and `wl_region` input masks every frame.
+    pub appendage_rects: Vec<RectF>,
 
     // Compositor & desktop state
     pub workspaces: Vec<WorkspaceInfo>,
@@ -459,6 +607,8 @@ pub struct NotchState {
     pub companion_question_idx: usize,
     pub blink_phase: Option<f32>,
     pub blink_remaining: u8,
+    /// Happy stalk-wiggle dance progress (`0..1`) after a celebration.
+    pub wiggle_phase: Option<f32>,
     pub rng_state: u64,
 
     // Last OSD displayed (retained during fade-out so content doesn't vanish abruptly)
@@ -467,6 +617,22 @@ pub struct NotchState {
 
     // Mini equalizer phase (fallback when real PCM monitor isn't active)
     pub equalizer_phase: f32,
+
+    // Spotlight launcher + clipboard ring
+    pub launcher: crate::launcher::LauncherState,
+    pub clipboard: crate::clipboard::ClipboardRing,
+
+    // Quick tools
+    pub caffeine: Option<CaffeineState>,
+    pub timer: Option<TimerState>,
+    pub album_art: Option<AlbumArt>,
+    /// Media scrubber drag preview (`0..1`) while the seek handle is held.
+    pub seek_preview: Option<f32>,
+
+    // Chameleon theme transition (`from` → `to` over `springs.theme_mix`)
+    pub chameleon: Option<ChameleonColors>,
+    pub theme_from: Option<ThemeColors>,
+    pub theme_to: Option<ThemeColors>,
 }
 
 impl NotchState {
@@ -501,6 +667,7 @@ impl NotchState {
             hovered_action: None,
             drag_target: None,
             hit_regions: Vec::with_capacity(64),
+            appendage_rects: Vec::with_capacity(4),
             workspaces: Vec::new(),
             active_window: String::new(),
             focused_output: String::new(),
@@ -541,10 +708,20 @@ impl NotchState {
             companion_question_idx: 0,
             blink_phase: None,
             blink_remaining: 0,
+            wiggle_phase: None,
             rng_state: seed.max(1),
             last_osd: None,
             osd_shown_at: None,
             equalizer_phase: 0.0,
+            launcher: crate::launcher::LauncherState::new(),
+            clipboard: crate::clipboard::ClipboardRing::new(),
+            caffeine: None,
+            timer: None,
+            album_art: None,
+            seek_preview: None,
+            chameleon: None,
+            theme_from: None,
+            theme_to: None,
         };
         state.refresh_clock();
         state.sync_spring_targets();
@@ -784,9 +961,10 @@ impl NotchState {
                 let mut h = 12.0; // top pad
                 h += 28.0; // header (workspaces + clock + DND)
                 h += 28.0; // segmented hub tab bar
+                h += 50.0; // quick tools row (Caffeine | Pomodoro | Clipboard | Power)
 
                 if self.config.modules.media && self.media.active {
-                    h += 58.0;
+                    h += 91.0;
                 }
 
                 let mut control_rows = 0usize;
@@ -894,6 +1072,19 @@ impl NotchState {
             let shown = self.tray_items.len().min(3) as f32;
             extra += shown * 19.0 + 4.0;
         }
+        if let Some(ref t) = self.timer {
+            extra += 34.0 + (t.label().len() as f32) * 6.2;
+        }
+        if let Some(c) = self.caffeine {
+            extra += 30.0 + (c.label().chars().count() as f32) * 6.0;
+        }
+        if self.config.tools.now_playing_morph
+            && self.config.modules.media
+            && self.media.active
+            && self.media.playing
+        {
+            extra += 126.0 + if self.album_art.is_some() { 26.0 } else { 0.0 };
+        }
         if self.config.companion.enabled {
             if let Some(ref q) = self.companion_question {
                 let q_w = ((q.chars().count() as f32) * 6.4 + 26.0).clamp(110.0, 210.0);
@@ -944,7 +1135,7 @@ impl NotchState {
             ),
             NotchMode::Notification => {
                 let extra_h = if self.config.companion.enabled {
-                    18.0
+                    20.0
                 } else {
                     0.0
                 };
@@ -956,12 +1147,8 @@ impl NotchState {
                 )
             }
             NotchMode::TransientOsd(_) => {
-                let extra_h = if self.config.companion.enabled {
-                    14.0
-                } else {
-                    0.0
-                };
-                let h = g.osd_height as f32 + extra_h;
+                // Crab eyes hang below the OSD pill, so it needs no extra header room.
+                let h = g.osd_height as f32;
                 (
                     g.osd_width as f32,
                     h,
@@ -969,6 +1156,12 @@ impl NotchState {
                     a.wing_radius,
                 )
             }
+            NotchMode::Launcher => (
+                self.launcher_width(),
+                self.launcher_height(),
+                (a.corner_radius + 10.0).min(30.0),
+                a.wing_radius,
+            ),
         };
 
         let tx = self.compute_target_screen_x(tw, twing);
@@ -1012,6 +1205,94 @@ impl NotchState {
             } else {
                 0.0
             });
+        self.springs
+            .launcher_opacity
+            .set_target(if matches!(self.mode, NotchMode::Launcher) {
+                1.0
+            } else {
+                0.0
+            });
+    }
+
+    /// Theme colors with the Chameleon overrides applied on top of the config.
+    pub fn chameleon_theme(&self, ch: ChameleonColors) -> ThemeColors {
+        let mut t = ThemeColors::from_config(&self.config);
+        let keep_a = |c: tiny_skia::Color, a: f32| {
+            tiny_skia::Color::from_rgba(c.red(), c.green(), c.blue(), a).unwrap_or(c)
+        };
+        let lift = |c: tiny_skia::Color, d: f32| {
+            tiny_skia::Color::from_rgba(
+                (c.red() + d).min(1.0),
+                (c.green() + d).min(1.0),
+                (c.blue() + d).min(1.0),
+                c.alpha(),
+            )
+            .unwrap_or(c)
+        };
+        t.background = keep_a(ch.surface, t.background.alpha());
+        t.background_bottom = keep_a(lift(ch.surface, 0.025), t.background_bottom.alpha());
+        t.accent = ch.accent;
+        t.accent_secondary = tiny_skia::Color::from_rgba(
+            ch.accent.red() * 0.78,
+            ch.accent.green() * 0.78,
+            ch.accent.blue() * 0.78,
+            1.0,
+        )
+        .unwrap_or(ch.accent);
+        t.urgency_normal = ch.accent;
+        t
+    }
+
+    /// Smoothly blend the live theme toward the Chameleon palette.
+    pub fn apply_chameleon(&mut self, ch: ChameleonColors) {
+        self.chameleon = Some(ch);
+        let to = self.chameleon_theme(ch);
+        self.theme_from = Some(self.colors);
+        self.theme_to = Some(to);
+        self.springs.theme_mix.snap(0.0);
+        self.springs.theme_mix.set_target(1.0);
+    }
+
+    /// Smoothly return to the configured (monochrome) theme.
+    pub fn clear_chameleon(&mut self) {
+        let to = ThemeColors::from_config(&self.config);
+        self.theme_from = Some(self.colors);
+        self.theme_to = Some(to);
+        self.springs.theme_mix.snap(0.0);
+        self.springs.theme_mix.set_target(1.0);
+    }
+
+    /// Spotlight mouth width (logical px).
+    pub fn launcher_width(&self) -> f32 {
+        let max_w = (self.canvas_width as f32 - 44.0).max(300.0);
+        (self.config.geometry.launcher_width as f32).clamp(300.0, max_w)
+    }
+
+    /// Spotlight mouth height for the current results (logical px).
+    pub fn launcher_height(&self) -> f32 {
+        let max_h = (self.canvas_height as f32 - 14.0).max(200.0);
+        self.launcher.content_height().clamp(180.0, max_h)
+    }
+
+    /// Live expressive modifiers for the crab eyes.
+    pub fn eye_mood(&self) -> EyeMood {
+        let alert = self.springs.eye_alert.unit_clamped();
+        let worried = self.springs.eye_worried.unit_clamped();
+        let happy = self.springs.eye_happy.unit_clamped();
+        let wiggle = self
+            .wiggle_phase
+            .map(|p| (p * std::f32::consts::TAU * 3.0).sin() * 14.0 * (1.0 - p))
+            .unwrap_or(0.0);
+        EyeMood {
+            stalk_extend: 1.0 + 0.32 * alert,
+            worried,
+            happy,
+            pupil_scale: 1.0 - 0.38 * alert,
+            splay_deg: wiggle,
+            tilt_deg: 0.0,
+            look_x_override: None,
+            look_y_override: if alert > 0.5 { Some(0.0) } else { None },
+        }
     }
 
     /// Switch the active Expanded Hub tab with smooth height morphing.
@@ -1394,24 +1675,95 @@ impl NotchState {
     }
 
     fn pick_companion_question(&mut self) -> String {
-        let hour = Local::now().hour();
-        if self.telemetry.cpu_percent >= 72.0 {
-            return "CPU alev aldı, ne derliyoruz?".into();
+        let now = Local::now();
+        let hour = now.hour();
+        let weekday = now.weekday();
+        let roll = self.next_rand_u64();
+        let pick = |pool: &[&str], r: u64| -> String {
+            pool.get((r % pool.len().max(1) as u64) as usize)
+                .copied()
+                .unwrap_or("Sırada ne var?")
+                .to_string()
+        };
+
+        // Urgent system moods first (always win)
+        if self.telemetry.cpu_percent >= 85.0 {
+            return pick(
+                &[
+                    "CPU kaynıyor, kolum yanıyor!",
+                    "Fanı ben de duyuyorum",
+                    "Ne derliyoruz böyle?",
+                ],
+                roll,
+            );
         }
-        if self.telemetry.ram_percent >= 78.0 {
-            return "RAM doldu, sekme mi kapatsak?".into();
+        if self.telemetry.ram_percent >= 85.0 {
+            return pick(
+                &["RAM doldu, sekme kapatalım?", "Kıskacım ağırlaştı…"],
+                roll,
+            );
         }
         if self.show_low_battery_pill() {
-            return "Pil azaldı, şarja takalım mı?".into();
+            return pick(&["Pil azaldı, şarja takalım?", "Enerjim bitiyor…"], roll);
         }
-        if (0..=4).contains(&hour) && self.next_rand_u64().is_multiple_of(3) {
-            return "Gece mesaisi mi, biraz uyusak mı?".into();
+
+        // Contextual moods (each with a chance so the crab doesn't repeat itself)
+        let mut candidates: Vec<String> = Vec::new();
+        if self.caffeine.is_some() {
+            candidates.push(pick(
+                &["Kahve iyi geldi, uyumam!", "Gözlerim fal taşı gibi"],
+                roll,
+            ));
         }
-        if (self.media.playing || self.audio_spectrum_active)
-            && self.next_rand_u64().is_multiple_of(3)
-        {
-            return "Bu parça iyiymiş, keyifler nasıl?".into();
+        if let Some(ref t) = self.timer {
+            candidates.push(match t.kind {
+                TimerKind::Focus => pick(&["Odaklan, ben bekçiyim", "Sessiz, çalışıyoruz"], roll),
+                TimerKind::Break => {
+                    pick(&["Molada ekrana bakma!", "Biraz esne, ben beklerim"], roll)
+                }
+                TimerKind::Countdown => format!("{} kaldı", t.label()),
+            });
         }
+        if self.media.playing || self.audio_spectrum_active {
+            candidates.push(pick(
+                &[
+                    "Bu parça iyiymiş!",
+                    "Kıskaçlarım ritim tutuyor",
+                    "Biraz daha açalım mı?",
+                ],
+                roll,
+            ));
+        }
+        if self.battery.present && self.battery.charging && self.battery.percent < 90 {
+            candidates.push("Şarj oluyoruz, oh be".into());
+        }
+        let unread = self.unread_notification_count();
+        if unread >= 3 {
+            candidates.push(format!("{unread} bildirim bekliyor"));
+        }
+        if self.clipboard.len() >= 20 {
+            candidates.push(format!("Panoda {} şey birikti", self.clipboard.len()));
+        }
+        match hour {
+            0..=4 => candidates.push(pick(&["Gece mesaisi mi?", "Ay doğdu, uyusak mı?"], roll)),
+            6..=9 => candidates.push(pick(&["Günaydın! Kahve?", "Bugün ne inşa ediyoruz?"], roll)),
+            12..=13 => candidates.push("Öğle arası mı?".into()),
+            18..=21 => candidates.push(pick(&["Akşam oldu, mola?", "Günün nasıl geçti?"], roll)),
+            _ => {}
+        }
+        match weekday {
+            chrono::Weekday::Fri if hour >= 16 => candidates.push("Cuma! Hafta sonu yakın".into()),
+            chrono::Weekday::Mon if hour < 12 => candidates.push("Pazartesi… dayan".into()),
+            chrono::Weekday::Sat | chrono::Weekday::Sun => {
+                candidates.push("Hafta sonu da mı çalışıyoruz?".into())
+            }
+            _ => {}
+        }
+        if !candidates.is_empty() && !roll.is_multiple_of(3) {
+            let i = (self.next_rand_u64() % candidates.len() as u64) as usize;
+            return candidates.swap_remove(i);
+        }
+
         const POOL: &[&str] = &[
             "Bugün ne inşa ediyoruz?",
             "Bir mola zamanı mı?",
@@ -1420,9 +1772,16 @@ impl NotchState {
             "Yeni bir fikir mi var?",
             "Sırada ne var?",
             "Bir şeye göz mü atayım?",
+            "Yan yan yürüyelim mi?",
+            "Kumda biraz dinlensek?",
+            "Super+Space, ağzım açık",
+            "Kıskaçlarım hazır!",
+            "Beni dürtmek serbest",
         ];
         let idx = self.companion_question_idx % POOL.len();
-        self.companion_question_idx = self.companion_question_idx.wrapping_add(1);
+        self.companion_question_idx = self
+            .companion_question_idx
+            .wrapping_add(1 + (roll % 3) as usize);
         POOL[idx].to_string()
     }
 
@@ -1479,6 +1838,14 @@ impl NotchState {
     /// Advance springs and any active visual animations. Returns `true` if another frame is needed.
     pub fn tick_animations(&mut self, dt: f32) -> bool {
         let mut active = self.springs.advance(dt);
+        if let (Some(from), Some(to)) = (self.theme_from, self.theme_to) {
+            let t = self.springs.theme_mix.unit_clamped();
+            self.colors = from.lerp(&to, t);
+            if !self.springs.theme_mix.is_moving() {
+                self.colors = to;
+                self.theme_from = None;
+            }
+        }
         if let Some(p) = self.blink_phase {
             let next = p + dt / 0.165;
             if next >= 1.0 {
@@ -1494,6 +1861,15 @@ impl NotchState {
                 self.blink_phase = Some(next);
                 active = true;
             }
+        }
+        if let Some(p) = self.wiggle_phase {
+            let next = p + dt / 1.1;
+            if next >= 1.0 {
+                self.wiggle_phase = None;
+            } else {
+                self.wiggle_phase = Some(next);
+            }
+            active = true;
         }
         if self.equalizer_is_animating() {
             self.equalizer_phase = (self.equalizer_phase + dt * 5.2) % std::f32::consts::TAU;
@@ -1513,6 +1889,7 @@ impl NotchState {
     pub fn needs_animation_frame(&self) -> bool {
         self.springs.is_moving()
             || self.blink_phase.is_some()
+            || self.wiggle_phase.is_some()
             || self.equalizer_is_animating()
             || (matches!(self.mode, NotchMode::Notification)
                 && self.notification_duration.is_some()

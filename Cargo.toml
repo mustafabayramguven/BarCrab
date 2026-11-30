@@ -1,6 +1,6 @@
 [package]
 name = "barcrab"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.89"
 description = "Ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar & ext-session-lock-v1 lockscreen"
@@ -49,6 +49,10 @@ notify = { version = "8", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+# JPEG decoding for album art & Chameleon wallpaper palettes. Cost/benefit: a mature,
+# pure-Rust, zero-dependency decoder with DCT-domain downscaling (decodes a 4K wallpaper
+# at 1/8 size → ~250 KB instead of ~25 MB) — rewriting progressive JPEG gains nothing.
+jpeg-decoder = { version = "0.3.2", default-features = false }
 
 [profile.release]
 opt-level = 3

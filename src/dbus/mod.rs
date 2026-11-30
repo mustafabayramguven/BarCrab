@@ -48,6 +48,15 @@ pub enum DbusCommand {
         level: u32,
         fallback_device: Option<String>,
     },
+    MediaSetPosition {
+        track_id: String,
+        position_us: i64,
+        current_us: i64,
+    },
+    /// `org.freedesktop.login1.Manager.{Suspend,Reboot,PowerOff}(interactive = true)`.
+    Login1Power {
+        method: &'static str,
+    },
 }
 
 /// Non-blocking handle for invoking D-Bus actions from the `calloop` main loop.
@@ -132,6 +141,19 @@ impl DbusHandle {
             device,
             raw,
         });
+    }
+
+    pub fn media_set_position(&self, track_id: String, position_us: i64, current_us: i64) {
+        let _ = self.tx.try_send(DbusCommand::MediaSetPosition {
+            track_id,
+            position_us,
+            current_us,
+        });
+    }
+
+    /// Ask logind to `Suspend`, `Reboot` or `PowerOff` (polkit decides; no root needed).
+    pub fn login1_power(&self, method: &'static str) {
+        let _ = self.tx.try_send(DbusCommand::Login1Power { method });
     }
 
     pub fn set_kbd_backlight(&self, level: u32, fallback_device: Option<String>) {
@@ -270,6 +292,35 @@ async fn run_dbus_worker(
             } => {
                 power::set_kbd_backlight(system_conn.as_ref(), level, fallback_device.as_deref())
                     .await;
+            }
+            DbusCommand::MediaSetPosition {
+                track_id,
+                position_us,
+                current_us,
+            } => {
+                if let Some(ref sconn) = session_conn {
+                    mpris_ctrl
+                        .set_position(sconn, &track_id, position_us, current_us)
+                        .await;
+                }
+            }
+            DbusCommand::Login1Power { method } => {
+                if let Some(ref sys) = system_conn {
+                    let res = sys
+                        .call_method(
+                            Some("org.freedesktop.login1"),
+                            "/org/freedesktop/login1",
+                            Some("org.freedesktop.login1.Manager"),
+                            method,
+                            &(true,),
+                        )
+                        .await;
+                    if let Err(err) = res {
+                        warn!("logind {method} failed: {err}");
+                    }
+                } else {
+                    warn!("System D-Bus unavailable; cannot {method}");
+                }
             }
         }
     }

@@ -24,7 +24,7 @@ corner_radius = 18.0
 wing_radius = 14.0
 
 [geometry]
-# Compact idle notch dimensions (roomy center stage for cartoon eyes + edge RAM/CPU bars)
+# Compact idle notch dimensions (crab eyes hang below the center, RAM/CPU crab arms below the corners)
 compact_width = 286
 compact_height = 32
 # Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
@@ -40,17 +40,20 @@ osd_height = 46
 exclusive_zone = 0
 # Wayland layer: "top" or "overlay"
 layer = "top"
-# Optional target monitor connector name (e.g. "DP-1", "eDP-1"); empty = compositor default
+# Target monitor: connector name ("DP-1", "eDP-1"), "" = compositor default,
+# "follow" = jump to the focused monitor (Hyprland/Niri), "all" = mirror the notch on every monitor
 output = ""
 # Open Expanded Hub on hover after a short dwell delay (click always toggles immediately)
 hover_opens_hub = true
 hover_open_delay_ms = 240
 # Grace delay before collapsing hub after pointer leaves
 hub_close_delay_ms = 360
-# Right-click horizontal dodge behavior: "away_and_center" or "cycle"
+# Right-click horizontal dodge behavior: "away_and_center" (dodge away from cursor, then back to center) or "cycle" (Center -> Right -> Left -> Center)
 dodge_mode = "away_and_center"
 # Horizontal inset from screen edge when dodged to Left or Right (logical px)
 dodge_edge_padding = 20
+# Spotlight mouth width (`barcrab ctl launcher`, bind it to Super+Space)
+launcher_width = 520
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -100,7 +103,7 @@ current = ""
 command = ""
 
 [companion]
-# Minimalist pure-white shadow-cat eyes persistent across Idle, Expanded Hub, Notifications & OSD
+# Concept D crab eyes: hang below the compact notch, stand up in Hub / Spotlight / notifications
 enabled = true
 track_cursor = true
 blink = true
@@ -125,3 +128,18 @@ battery = true
 low_battery_threshold = 20
 telemetry = true
 osd_timeout_ms = 1800
+
+[tools]
+# Clipboard ring: last 25 text copies, kept in RAM only (ext/wlr data-control)
+clipboard = true
+# Pomodoro focus / break lengths in minutes (`barcrab ctl timer pomodoro`)
+pomodoro_minutes = 25
+break_minutes = 5
+# Default caffeine duration in minutes for `barcrab ctl caffeine` (0 = until toggled off)
+caffeine_minutes = 0
+# Chameleon: tint accent + surface from the current wallpaper (default: monochrome)
+chameleon = false
+# MPRIS album art (file:// directly, http(s):// via curl when installed)
+album_art = true
+# Widen the compact notch with cover + title while music plays
+now_playing_morph = true

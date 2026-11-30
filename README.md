@@ -4,11 +4,32 @@
 
 ## Core Philosophy & Performance
 
-- **Ultra-Low Memory (`< 30 MB` RSS, typically `~12–18 MB`):** Pure software rendering to `wl_shm` buffers via `tiny-skia` + `cosmic-text`. No GTK, Qt, Iced, Slint, Electron, OpenGL, or Vulkan GPU contexts.
+- **Low Memory (hard budget `< 100 MB` RSS, typically `~15–35 MB` at 2x HiDPI):** Pure software rendering to `wl_shm` buffers via `tiny-skia` + `cosmic-text`. No GTK, Qt, Iced, Slint, Electron, OpenGL, or Vulkan GPU contexts.
 - **`0.0%` Idle CPU & Zero Idle Redraw:** Strictly event-driven on a single-threaded `calloop` main loop. Wayland `wl_surface.frame` callbacks are requested **only** while a spring animation, blink, or live audio spectrum is active and stop the exact millisecond motion settles.
 - **Dynamic Input Masking (`wl_region`) & True Click-Through Dodge:** Transparent margins and vacated screen areas pass clicks directly through to underlying windows on every frame.
 - **Accurate Damage Tracking:** Submits tight `wl_surface.damage_buffer` regions covering only the animated silhouette, with full pixel-clipped text rendering for zero ghost trails.
 - **Spring Physics Motion:** Every width/height morph, horizontal dodge slide, corner radius & concave Bézier wing transition, eye gaze follow, audio bar, opacity cross-fade, progress bar, and OSD pill is driven by a sub-stepped damped harmonic oscillator (`snappy`, `smooth`, `bouncy`, or custom `stiffness`/`damping`).
+
+## What's New in v0.1.8 — the Crab Update
+
+- **Concept D crab eyes:** The cat eyes are now oval crab eyes on stalks. In the compact bar they hang below the notch. In the Hub, Spotlight and notification cards the stalks swing 180° so the eyes stand up. They blink by pulling back into their sockets, fold down under DND, and have new moods: happy, worried and alert.
+- **RAM/CPU crab arms:** The edge meters are now two crab arms hanging from the notch's corners. Each arm fills like a gauge, and its pincer opens wider as load rises. Click an arm to open telemetry.
+- **Notch Spotlight (`barcrab ctl launcher`):** The crab opens its mouth into a command palette, and its pincers grip the selected row.
+  - **Apps:** Fuzzy search over `.desktop` apps, Turkish-aware (`ı/i`, `ş/s`…), with frecency and desktop actions.
+  - **`=` calculator:** Shop-style `%`, decimal comma, functions and constants, plus history.
+  - **`>` commands:** Runs `barcrab ctl` actions.
+  - **Clipboard ring:** Browse past copies.
+  - **Power menu:** Destructive actions need a second Enter within 3 s.
+  - **Focus:** The keyboard is grabbed only while Spotlight is open.
+- **Media:** Album art from MPRIS `artUrl` (local files, or http via `curl`), an ambient glow from the cover's dominant color, and a drag-to-seek scrubber (`SetPosition`). While music plays, the compact notch shows the cover and title.
+- **Tools:**
+  - **Caffeine:** Uses `zwp_idle_inhibit_manager_v1` and can run for a set time (`barcrab ctl caffeine 2h`).
+  - **Pomodoro / countdown pill:** A progress ring in the notch; Focus is followed by an automatic Break.
+  - **Quick-tool tiles:** In the Hub.
+- **Clipboard ring:** Keeps your last 25 text copies, in RAM only. Uses `ext-data-control-v1`, falling back to `zwlr-data-control-v1`. Supports pins, skips copies that password managers mark as secret, and can paste back through Spotlight.
+- **Chameleon mode (`[tools] chameleon = true`):** Picks accent and surface colors from your wallpaper using median-cut written in pure Rust, with a WCAG contrast guard. The theme change animates with a spring.
+- **Multi-monitor:** `output = "follow"` moves the notch to the focused monitor (Hyprland/Niri). `output = "all"` mirrors it on every monitor; each mirror uses one reusable shm buffer.
+- **More companion lines:** The crab's questions now depend on context: CPU/RAM/battery, caffeine, timers, music, charging, unread notifications, clipboard, time of day and weekday.
 
 ## Features
 
@@ -20,23 +41,37 @@
 - **Native Wayland Lockscreen (`barcrab-lock` / `barcrab lock`):**
   - Implements `ext-session-lock-v1` for **Hyprland, Niri, Sway, MangoWM, dwl** with full multi-monitor support, live hotplug coverage (newly plugged monitors are locked immediately), `xkbcommon` keyboard input (Turkish Q, dead keys, UTF-8, `Backspace`, `Ctrl+W`, `Ctrl+U`, `Esc`, `Enter`, Caps Lock indicator), and clean `unlock_and_destroy` teardown.
   - **Real Async Linux PAM Authentication:** Runs on a dedicated worker thread via dynamic `libpam.so.0` loading (zero C dev headers required, `barcrab-lock` → `login` fallback), with volatile memory zeroization of password buffers and zero password logging.
-  - **Expressive Concept B Shadow-Cat Eye Choreography (Shared Eye Engine):**
+  - **Crab-Eye Choreography (Shared Concept D Eye Engine):**
     - **Lock-In:** Eyes smoothly scale down from the top-center notch into the upper-center lock stage.
-    - **Idle:** Calm pure-white almond eyes with gentle breathing, natural blinking, and subtle cursor follow.
+    - **Idle:** Calm oval crab eyes on stalks that breathe and blink, then wander around the stage every few seconds. Before a long trip they duck into their sockets and pop back up somewhere else.
     - **Typing Privacy Mode:** First keypress immediately averts gaze hard up-left or up-right with tilted head and innocent half-lids (*"totally not watching"*).
     - **Sneaky Peek:** Pausing while characters are in the field (~2s, configurable) makes the eyes slyly dart down toward the password capsule; the next keypress snaps them guiltily away to the opposite corner!
     - **Authenticating / Wrong Password / Unlock Success:** Centered pulse while verifying; suspicious furrowed feline squint + horizontal pill shake + crimson halo on wrong password; warm crescent `⌒ ⌒` happy blink & glide back up to the top notch on unlock.
   - **Hyprlock-Inspired Config (`~/.config/barcrab/lock.toml`):** Supports `solid`, `image`, and live `screenshot_blur` (`zwlr_screencopy_manager_v1` + 3-pass box blur with automatic `solid` fallback), plus clock, date, eye scale, and input field styling.
   - **Safe Preview / Windowed Mode:** Run `barcrab-lock --preview` (or `barcrab lock --windowed --preview-password 1234`) to test every animation and state inside a regular Wayland window without locking your session.
-- **Compact Idle Notch, Persistent Shadow-Cat Eyes & Edge RAM/CPU Bars:**
-  - Concave cubic Bézier upper wings fused to the top edge, **far-left vertical RAM meter bar** and **far-right vertical CPU meter bar** (spring-animated, restrained monochrome accent warming softly under heavy load; click to open full telemetry), workspace indicators (with Hyprland auto-discovery & configurable `min_workspaces`), wall-clock aligned clock (wakes once per minute), compact System Tray icons, real audio-reactive equalizer, and contextual status pills (muted audio, low battery, unread notification badge, DND).
-  - **Persistent White Shadow-Cat Eyes (`[companion]`):** Minimalist snow-white almond feline eyes with vertical obsidian pupils and a crisp pinpoint catchlight — staying smoothly anchored at top-center across **Idle, Expanded Hub, Notifications, and OSD** without ever disappearing. Tracks your mouse cursor with subtle 3D perspective turn, blinks with sleek angled feline eyelids, rests half-lidded under Do Not Disturb, tilts curiously on incoming notifications, and asks occasional short questions (click eyes or run `barcrab ctl poke`).
+- **Compact Idle Notch, Persistent Crab Eyes & RAM/CPU Crab Arms:**
+  - **Notch:** Concave cubic Bézier upper wings fused to the top edge.
+  - **RAM and CPU crab arms** at the left and right corners. They are spring-animated, use a muted monochrome accent that warms softly under heavy load, and open full telemetry when clicked.
+  - **Workspace indicators,** with Hyprland auto-discovery and configurable `min_workspaces`.
+  - **Wall-clock aligned clock** that wakes once per minute.
+  - **Compact System Tray icons** and a real audio-reactive equalizer.
+  - **Contextual status pills:** muted audio, low battery, unread notification badge, DND, caffeine, timer, now playing.
+  - **Persistent Crab Eyes (`[companion]`):** White oval capsule eyes with a dark horizontal pupil band and a small catchlight, on swinging stalks. They are never hidden:
+    - In the compact bar they **hang** below the notch.
+    - In the **Hub, Spotlight, notifications and OSD** they **stand up**.
+    - They follow your cursor, blink by pulling back into their sockets, and fold their stalks down under Do Not Disturb.
+    - They brighten after a finished Pomodoro, look worried at an armed power action, and perk up on incoming notifications.
+    - Now and then they ask a short question that fits the moment (click the eyes or run `barcrab ctl poke`).
 - **Real-Time Audio-Reactive Equalizer:** Lightweight pure-Rust 5-band Goertzel DFT streaming `@DEFAULT_MONITOR@` via `parec` / `pw-record` (zero extra crates, zero events/redraws while silent, automatic reconnect on output sink switch, graceful MPRIS fallback).
 - **Native Wayland System Tray (`StatusNotifierWatcher` / SNI):** Pure-`zbus` system tray host & co-host decoding both `IconPixmap` (ARGB32) and theme PNG icons (capped to `24×24`, `< 50 KB` total) with left-click (`Activate`), right-click (`ContextMenu`), middle-click (`SecondaryActivate`), compact notch icons, and an interactive **Tray** strip with hover tooltips in the Hub.
 - **Interactive D-Bus Notification Daemon & History:** Built-in `org.freedesktop.Notifications` server over lightweight `zbus` (`async-io`, no `tokio`). Hover pauses auto-dismiss; left-click activates/dismisses; right-click dismisses immediately. All incoming notifications are automatically archived into the **Alerts** history tab (even while DND suppresses popups). Gracefully steps aside with a clear warning if another daemon (`mako`, `dunst`, `swaync`) already owns the name.
 - **Expanded Control Hub (`Controls` | `Network` | `Calendar` | `Alerts` | `Settings` Tabs):** Hover (configurable dwell delay) or click to smoothly expand:
   - **Controls Tab:**
-    - **MPRIS2 Media Player:** Track title, artist, Prev / Play-Pause / Next buttons, 5-bar real audio equalizer, and progress bar.
+    - **Quick Tools Row:** One-click tiles: **Caffeine**, **Pomodoro**, **Clipboard** and **Power**.
+    - **MPRIS2 Media Player:**
+      - Album art with an ambient glow from the cover's dominant color.
+      - Track title and artist; Prev / Play-Pause / Next buttons.
+      - A drag-to-seek scrubber with a time bubble and elapsed/remaining labels.
     - **Audio Control:** Interactive volume slider, mute toggle, **microphone mute** button, **output sink switcher** (Speakers ↔ Headphones), and mouse wheel scroll anywhere on the notch (reactive `pactl subscribe`, zero polling).
     - **Internal Display Brightness:** Auto-detected `/sys/class/backlight/*` with `inotify` watching and rootless `logind` (`org.freedesktop.login1.Session.SetBrightness`) + `brightnessctl` fallback.
     - **External Monitor Brightness (`ddcutil`):** Dedicated single-threaded async worker with non-blocking startup discovery, per-bus `150 ms` debounce & value coalescing, optimistic spring UI updates, and zero overlapping I2C calls.
@@ -62,7 +97,10 @@ src/
 ├── lib.rs                  # Shared crate modules (zero duplication between `barcrab` & `barcrab-lock`)
 ├── main.rs                 # `barcrab` CLI dispatch & daemon entrypoint
 ├── bin/barcrab_lock.rs     # Standalone `barcrab-lock` binary entrypoint
-├── eyes/mod.rs             # Shared Concept B pure-white shadow-cat eye rendering engine (2x HiDPI)
+├── eyes/mod.rs             # Shared Concept D crab-eye engine (stalks, hang/stand flip, moods; bar + lock)
+├── launcher/               # Spotlight: state, fuzzy matcher, calculator, `.desktop` scanner & detached spawn
+├── clipboard.rs            # RAM-only clipboard ring (25 entries, pins, secret-hint skip)
+├── imaging.rs              # PNG/JPEG decode, median-cut palette, WCAG contrast (chameleon + album art)
 ├── lock/                   # Wayland `ext-session-lock-v1` + `--preview` xdg window, async PAM, blur, choreography
 ├── cli.rs                  # Zero-bloat CLI parser (`ctl`, `dodge`, `lock`)
 ├── config.rs               # TOML config schema, presets, auto-generation, inotify hot-reload
@@ -78,7 +116,7 @@ src/
 ├── compositor/             # Auto-detecting `CompositorBackend` (Niri, Hyprland + cursor tracking, generic)
 ├── brightness/             # Internal sysfs, async debounced `ddcutil`, keyboard backlight
 ├── dbus/                   # Single-thread `zbus`/`async-io` Notifications, MPRIS2, SNI System Tray, UPower, logind
-└── render/                 # Concave Bézier notch shell, clipped `cosmic-text` rasterizer & widgets
+└── render/                 # Notch shell, crab arms/pincers (`crab.rs`), Spotlight mouth (`launcher.rs`), widgets
 ```
 
 ## Installation
@@ -90,7 +128,7 @@ src/
 sudo pacman -S --needed pkgconf wayland libxkbcommon fontconfig
 
 # Optional runtime tools (gracefully degraded if absent)
-sudo pacman -S --needed ddcutil brightnessctl libpulse networkmanager bluez-utils swww
+sudo pacman -S --needed ddcutil brightnessctl libpulse networkmanager bluez-utils swww curl wl-clipboard
 ```
 
 ### Build from Source
@@ -142,6 +180,11 @@ If `ddcutil` is not installed or permissions are missing, BarCrab logs a single 
 spawn-at-startup "barcrab"
 
 binds {
+    // Spotlight (apps / clipboard / power / calculator)
+    Mod+Space   { spawn "barcrab" "ctl" "launcher" "--toggle"; }
+    Mod+V       { spawn "barcrab" "ctl" "launcher" "clipboard"; }
+    Mod+Escape  { spawn "barcrab" "ctl" "launcher" "power"; }
+
     // Toggle Expanded Control Hub / Open Settings / Open Network
     Mod+N       { spawn "barcrab" "ctl" "toggle-hub"; }
     Mod+Shift+N { spawn "barcrab" "ctl" "open-settings"; }
@@ -171,6 +214,16 @@ binds {
 
 ```ini
 exec-once = barcrab
+
+# Spotlight (apps / clipboard / power / calculator)
+bind = SUPER, SPACE,  exec, barcrab ctl launcher --toggle
+bind = SUPER, V,      exec, barcrab ctl launcher clipboard
+bind = SUPER, ESCAPE, exec, barcrab ctl launcher power
+bind = SUPER, C,      exec, barcrab ctl launcher --query =
+
+# Tools
+bind = SUPER SHIFT, C, exec, barcrab ctl caffeine toggle
+bind = SUPER, P,       exec, barcrab ctl timer toggle
 
 # Toggle Expanded Control Hub / Open Settings
 bind = $mainMod, N, exec, barcrab ctl toggle-hub
@@ -221,7 +274,13 @@ barcrab ctl open-calendar
 barcrab ctl open-notifications
 barcrab ctl clear-notifications
 barcrab ctl open-settings
-barcrab ctl set-output          DP-1 | eDP-1 | auto
+barcrab ctl set-output          DP-1 | eDP-1 | auto | follow | all
+barcrab ctl launcher            [apps | clipboard | commands | power] [--toggle] [--query TEXT]
+barcrab ctl caffeine            toggle | on | off | 45m | 2h
+barcrab ctl timer               pomodoro | break | 10m | 90s | stop | toggle
+barcrab ctl power               lock | suspend | logout | reboot | shutdown   # opens the 2-step menu
+barcrab ctl clipboard           show | list | clear
+barcrab ctl chameleon           toggle | on | off
 barcrab ctl poke
 barcrab ctl dnd                 toggle | on | off
 barcrab ctl reload
@@ -234,11 +293,12 @@ On first launch, BarCrab automatically creates `~/.config/barcrab/config.toml` (
 
 Key sections (`config.toml`):
 - `[appearance]` — RGBA hex colors, font family/size, bottom corner radius, concave wing curve size.
-- `[geometry]` — Dimensions for compact, expanded hub, notification, and OSD states; `exclusive_zone`, `layer`, optional target `output`, `dodge_mode` (`"away_and_center"` | `"cycle"`), `dodge_edge_padding`, and hover dwell/close timings.
+- `[geometry]` — Dimensions for the compact, expanded hub, notification, OSD and Spotlight (`launcher_width`) states; `exclusive_zone`, `layer`, target `output` (connector name, `"follow"` or `"all"`), `dodge_mode` (`"away_and_center"` | `"cycle"`), `dodge_edge_padding`, and hover dwell/close timings.
 - `[animation]` — `preset` (`"snappy"`, `"smooth"`, `"bouncy"`) plus optional custom `stiffness` and `damping`.
 - `[notifications]` — Enable/disable daemon, default timeout, `max_body_lines`, `max_history` (default `30`), urgency colors, and `dnd_on_startup`.
 - `[brightness]` — Internal backlight toggle/override, `ddcutil` debounce (`150 ms`), step size, extra flags (`--noverify`, `--sleep-multiplier`), manual `[[brightness.external_displays]]`, and keyboard backlight settings.
-- `[companion]` — Concept B pure-white shadow-cat eyes (`enabled`, `track_cursor`, `blink`, `ask_questions`, `question_interval_secs`).
+- `[companion]` — Concept D crab eyes (`enabled`, `track_cursor`, `blink`, `ask_questions`, `question_interval_secs`).
+- `[tools]` — `clipboard`, `pomodoro_minutes`, `break_minutes`, `caffeine_minutes`, `chameleon`, `album_art`, `now_playing_morph`.
 - `[modules]` — Toggle individual modules (`workspaces`, `min_workspaces`, `tray`, `audio_visualizer`, `media`, `network`, `battery`, `telemetry`), `strftime` clock/date formats, and OSD timeout.
 
 Key sections (`lock.toml`):

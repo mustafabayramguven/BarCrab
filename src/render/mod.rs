@@ -1,6 +1,8 @@
 //! Pure-CPU frame composer using `tiny-skia` + `cosmic-text` with damage tracking,
 //! unified minimalist monochrome styling, and direct RGBA -> `wl_shm` ARGB8888 blitting.
 
+pub mod crab;
+pub mod launcher;
 pub mod notch;
 pub mod text;
 pub mod widgets;
@@ -10,15 +12,17 @@ use tiny_skia::{Color, Mask, Pixmap, PixmapMut};
 
 use crate::config::{parse_hex_color, with_alpha, AnimationPreset, ACCENT_SWATCHES, THEME_PRESETS};
 use crate::event::NotificationUrgency;
+use crate::eyes::{draw_crab_eyes, EyePose, EyeStyle};
+use crate::render::crab::{draw_crab_arm, CrabArm};
 use crate::render::notch::{paint_notch_shell, IntRect, NotchGeometry};
 use crate::render::text::{TextRenderer, TextStyle};
 use crate::render::widgets::{
-    draw_cat_eyes, draw_discrete_blocks, draw_edge_meter_bar, draw_equalizer, draw_hue_bar,
-    draw_icon_battery, draw_icon_bluetooth, draw_icon_chevron, draw_icon_close, draw_icon_ethernet,
-    draw_icon_kbd_light, draw_icon_lock, draw_icon_media_next, draw_icon_media_play_pause,
-    draw_icon_media_prev, draw_icon_mic, draw_icon_monitor, draw_icon_moon, draw_icon_speaker,
-    draw_icon_sun, draw_icon_wallpaper, draw_icon_wifi, draw_slider, draw_tray_icon_rgba,
-    fill_circle, fill_rounded_rect, stroke_rounded_rect,
+    draw_discrete_blocks, draw_equalizer, draw_hue_bar, draw_icon_battery, draw_icon_bluetooth,
+    draw_icon_chevron, draw_icon_close, draw_icon_ethernet, draw_icon_kbd_light, draw_icon_lock,
+    draw_icon_media_next, draw_icon_media_play_pause, draw_icon_media_prev, draw_icon_mic,
+    draw_icon_monitor, draw_icon_moon, draw_icon_speaker, draw_icon_sun, draw_icon_wallpaper,
+    draw_icon_wifi, draw_rgba_rounded, draw_slider, draw_tray_icon_rgba, fill_circle,
+    fill_rounded_rect, fill_rounded_rect_glow, meter_load_color, stroke_rounded_rect,
 };
 use crate::state::{
     DragTarget, HitAction, HitRegion, HubTab, NotchMode, NotchState, NotificationHistoryEntry,
@@ -26,13 +30,17 @@ use crate::state::{
 };
 use crate::telemetry::format_net_speed;
 
-/// Anchor coordinates for the persistent Concept B white shadow-cat eyes within a given mode.
+/// Anchor of the persistent Concept D crab eyes within a given mode.
+///
+/// `socket_y` is the shell edge the eye sockets sit on; `flip` is `0.0` when the
+/// eyes hang below it (compact / OSD) and `1.0` when they stand above it (tall headers).
 #[derive(Debug, Clone, Copy)]
 struct EyeAnchor {
     cx: f32,
-    cy: f32,
+    socket_y: f32,
     eye_scale: f32,
     curious_floor: f32,
+    flip: f32,
 }
 
 /// Owns the persistent `tiny-skia` offscreen canvas, text shaper, and damage rect history.
@@ -40,6 +48,8 @@ pub struct Renderer {
     pixmap: Pixmap,
     text: TextRenderer,
     last_painted_rect: Option<IntRect>,
+    /// Lazily decoded freedesktop app icons for Spotlight rows.
+    pub app_icons: launcher::AppIconCache,
 }
 
 impl Renderer {
@@ -49,6 +59,7 @@ impl Renderer {
             pixmap,
             text: TextRenderer::new(),
             last_painted_rect: None,
+            app_icons: launcher::AppIconCache::default(),
         }
     }
 
@@ -138,77 +149,130 @@ impl Renderer {
         } else {
             None
         };
+        let launcher_alpha = state.springs.launcher_opacity.unit_clamped();
+        let launcher_eye_anchor = if launcher_alpha > 0.015 {
+            self.render_launcher(
+                state,
+                &geom,
+                launcher_alpha,
+                scale_f,
+                clip_mask.as_ref(),
+                matches!(state.mode, NotchMode::Launcher),
+            )
+        } else {
+            None
+        };
 
-        // Persistent Concept B white shadow-cat eyes interpolated smoothly across ALL modes
-        // (Idle, ExpandedHub, Notification, TransientOsd) so they never vanish or ghost-double.
+        // Far-left RAM / far-right CPU crab arms hanging from the shell's lower corners
+        // (compact mode only; they fold away with the compact layer's opacity).
+        state.appendage_rects.clear();
+        if compact_alpha > 0.015 && state.config.modules.telemetry && geom.width >= 150.0 {
+            self.render_crab_arms(state, &geom, compact_alpha, scale_f);
+        }
+
+        // Persistent Concept D crab eyes interpolated smoothly across ALL modes
+        // (Idle, ExpandedHub, Notification, TransientOsd, Launcher) so they never vanish.
         if state.config.companion.enabled {
             let mut sum_w = 0.0_f32;
             let mut sum_x = 0.0_f32;
             let mut sum_y = 0.0_f32;
             let mut sum_s = 0.0_f32;
             let mut sum_curious = 0.0_f32;
+            let mut sum_flip = 0.0_f32;
 
             for (w, anchor) in [
                 (compact_alpha, compact_eye_anchor),
                 (hub_alpha, hub_eye_anchor),
                 (notif_alpha, notif_eye_anchor),
                 (osd_alpha, osd_eye_anchor),
+                (launcher_alpha, launcher_eye_anchor),
             ] {
                 if w > 0.005 {
                     if let Some(a) = anchor {
                         sum_w += w;
                         sum_x += a.cx * w;
-                        sum_y += a.cy * w;
+                        sum_y += a.socket_y * w;
                         sum_s += a.eye_scale * w;
                         sum_curious += a.curious_floor * w;
+                        sum_flip += a.flip * w;
                     }
                 }
             }
 
             if sum_w > 0.005 {
                 let eyes_cx = sum_x / sum_w;
-                let eyes_cy = sum_y / sum_w;
+                let socket_y = sum_y / sum_w;
                 let eye_scale = sum_s / sum_w;
                 let curious_floor = sum_curious / sum_w;
+                let flip = (sum_flip / sum_w).clamp(0.0, 1.0);
                 let eye_alpha = sum_w.clamp(0.0, 1.0);
                 let look_x = state.effective_eye_look_x();
-                // Subtly glance downward toward an incoming notification message
-                let look_y = state.springs.eye_look_y.current * (1.0 - notif_alpha * 0.45)
-                    + 0.78 * (notif_alpha * 0.45);
-                let blink = state.blink_amount();
-                let sleepy = state.springs.eye_sleepy.unit_clamped();
-                let curious = state.springs.eye_curious.unit_clamped().max(curious_floor);
+                // Hanging eyes look slightly down at the desktop; standing eyes glance
+                // down toward an incoming notification message.
+                let raw_look_y = state.springs.eye_look_y.current * 2.0 - 0.6;
+                let look_y = (raw_look_y * (1.0 - notif_alpha * 0.45) + 0.85 * notif_alpha * 0.45)
+                    .clamp(-1.0, 1.0);
+                let mood = state.eye_mood();
+                let pose = EyePose {
+                    look_x: mood.look_x_override.unwrap_or(look_x),
+                    look_y: mood.look_y_override.unwrap_or(look_y),
+                    blink: state.blink_amount(),
+                    sleepy: state.springs.eye_sleepy.unit_clamped(),
+                    curious: state.springs.eye_curious.unit_clamped().max(curious_floor),
+                    suspicious: 0.0,
+                    happy: mood.happy,
+                    head_tilt_deg: -6.0 * state.springs.eye_curious.unit_clamped() + mood.tilt_deg,
+                    pupil_scale: mood.pupil_scale,
+                    breath_scale: 1.0,
+                    flip,
+                    stalk_extend: mood.stalk_extend,
+                    worried: mood.worried,
+                    splay_deg: mood.splay_deg,
+                };
+                let style = EyeStyle {
+                    socket_fill: Some(state.colors.background_bottom),
+                    socket_rim: state.colors.border,
+                    ..EyeStyle::default()
+                };
 
                 let mut pm = self.pixmap.as_mut();
-                draw_cat_eyes(
+                let bounds = draw_crab_eyes(
                     &mut pm,
                     eyes_cx,
-                    eyes_cy,
+                    socket_y,
                     eye_scale,
-                    look_x,
-                    look_y,
-                    blink,
-                    sleepy,
-                    curious,
+                    &pose,
+                    &style,
                     eye_alpha,
                     scale_f,
                     clip_mask.as_ref(),
                 );
 
-                if matches!(state.mode, NotchMode::Idle | NotchMode::ExpandedHub) {
-                    let hit_w = 40.0 * eye_scale;
-                    let hit_h = 26.0 * eye_scale;
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(
-                            eyes_cx - hit_w * 0.5,
-                            (eyes_cy - hit_h * 0.5).max(0.0),
-                            hit_w,
-                            hit_h,
-                        ),
-                        action: HitAction::PokeCompanion,
-                    });
+                if let Some(b) = bounds {
+                    let rect = RectF::new(b.x0, b.y0.max(0.0), b.width(), b.height());
+                    state.appendage_rects.push(rect);
+                    if matches!(state.mode, NotchMode::Idle | NotchMode::ExpandedHub) {
+                        state.hit_regions.push(HitRegion {
+                            rect,
+                            action: HitAction::PokeCompanion,
+                        });
+                    }
                 }
             }
+        }
+
+        // Appendages (hanging eyes & arms) extend below the shell: include them in damage.
+        let mut current_rect = current_rect;
+        for r in &state.appendage_rects {
+            let ir = IntRect::new(
+                r.x.floor() as i32 - 2,
+                r.y.floor() as i32 - 2,
+                r.w.ceil() as i32 + 4,
+                r.h.ceil() as i32 + 4,
+            )
+            .scale(scale)
+            .clamp(bw, bh);
+            current_rect = current_rect.union(ir);
         }
 
         let full_rect = IntRect::new(0, 0, bw, bh);
@@ -273,72 +337,10 @@ impl Renderer {
         let slide_y = (1.0 - alpha) * -4.0;
         let cy = geom.height * 0.5 + slide_y;
 
-        // 0. Far-left RAM & far-right CPU vertical usage bars hugging the notch edges
+        // 0. RAM / CPU now live in the hanging crab arms (see `render_crab_arms`); keep a
+        //    slightly wider inner padding so content never crowds the shoulder joints.
         let pad_x = if state.config.modules.telemetry && geom.width >= 150.0 {
-            let bar_w = 4.5_f32;
-            let bar_h = (geom.height - 14.0).clamp(12.0, 20.0);
-            let bar_y = cy - bar_h * 0.5;
-            let ram_x = geom.left() + 10.5;
-            let cpu_x = geom.right() - 10.5 - bar_w;
-
-            let ram_lvl = if state.springs.ram_level.current > 0.001
-                || state.springs.ram_level.target > 0.001
-            {
-                state.springs.ram_level.unit_clamped()
-            } else {
-                (state.telemetry.ram_percent / 100.0).clamp(0.0, 1.0)
-            };
-            let cpu_lvl = if state.springs.cpu_level.current > 0.001
-                || state.springs.cpu_level.target > 0.001
-            {
-                state.springs.cpu_level.unit_clamped()
-            } else {
-                (state.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0)
-            };
-
-            let ram_hov = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu: false });
-            let cpu_hov = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu: true });
-
-            draw_edge_meter_bar(
-                &mut pm,
-                ram_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                ram_lvl,
-                state.telemetry.ram_percent,
-                state.colors.accent,
-                ram_hov,
-                alpha,
-                scale,
-                clip,
-            );
-            draw_edge_meter_bar(
-                &mut pm,
-                cpu_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                cpu_lvl,
-                state.telemetry.cpu_percent,
-                state.colors.accent,
-                cpu_hov,
-                alpha,
-                scale,
-                clip,
-            );
-
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(ram_x - 3.5, 0.0, bar_w + 7.0, geom.height),
-                    action: HitAction::TelemetryBar { is_cpu: false },
-                });
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(cpu_x - 3.5, 0.0, bar_w + 7.0, geom.height),
-                    action: HitAction::TelemetryBar { is_cpu: true },
-                });
-            }
-            23.0
+            18.0
         } else {
             14.0
         };
@@ -395,6 +397,115 @@ impl Renderer {
             }
         }
 
+        // 1b. Live Pomodoro / countdown pill (ring + MM:SS)
+        if let Some(ref timer) = state.timer {
+            let label = timer.label();
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.5,
+                with_alpha(state.colors.text_primary, alpha),
+            );
+            let tw = self.text.measure_width(&label, &st);
+            let pill_w = tw + 30.0;
+            let px = cursor_x + 2.0;
+            fill_rounded_rect(
+                &mut pm,
+                px,
+                cy - 9.0,
+                pill_w,
+                18.0,
+                9.0,
+                with_alpha(Color::WHITE, 0.09 * alpha),
+                scale,
+                clip,
+            );
+            let ring_c = (px + 11.0, cy);
+            let frac = timer.fraction_left();
+            crate::render::crab::draw_ring(
+                &mut pm,
+                ring_c,
+                5.0,
+                frac,
+                with_alpha(Color::WHITE, 0.18 * alpha),
+                with_alpha(
+                    if timer.kind == crate::state::TimerKind::Break {
+                        state.colors.accent_secondary
+                    } else {
+                        state.colors.accent
+                    },
+                    alpha,
+                ),
+                scale,
+                clip,
+            );
+            self.text.draw_text_centered_y(
+                &mut pm,
+                &label,
+                px + 21.0,
+                cy - 9.0,
+                18.0,
+                scale,
+                &st,
+                clip,
+            );
+            cursor_x = px + pill_w + 6.0;
+        }
+
+        // 1c. Now playing: tiny cover + title while music plays (compact morph)
+        if state.config.tools.now_playing_morph
+            && state.config.modules.media
+            && state.media.active
+            && state.media.playing
+        {
+            let max_text = 118.0;
+            let mut tx = cursor_x + 4.0;
+            if let Some(ref art) = state.album_art {
+                draw_rgba_rounded(
+                    &mut pm,
+                    &art.image,
+                    tx,
+                    cy - 10.0,
+                    20.0,
+                    5.5,
+                    alpha,
+                    scale,
+                    clip,
+                );
+                tx += 26.0;
+            }
+            let title = if state.media.title.is_empty() {
+                state.media.player_name.clone()
+            } else {
+                state.media.title.clone()
+            };
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.0,
+                with_alpha(state.colors.text_primary, alpha),
+            )
+            .with_max_width(max_text);
+            self.text
+                .draw_text(&mut pm, &title, tx, cy - 13.0, scale, &st, clip);
+            if !state.media.artist.is_empty() {
+                let st2 = TextStyle::regular(
+                    &state.config.appearance.font_family,
+                    8.5,
+                    with_alpha(state.colors.text_secondary, alpha),
+                )
+                .with_max_width(max_text);
+                self.text.draw_text(
+                    &mut pm,
+                    &state.media.artist,
+                    tx,
+                    cy + 0.5,
+                    scale,
+                    &st2,
+                    clip,
+                );
+            }
+            cursor_x = tx + max_text + 4.0;
+        }
+
         // 2. Right side: Clock + contextual status pills (strictly when relevant)
         let mut right_x = right;
 
@@ -417,6 +528,51 @@ impl Renderer {
                 clip,
             );
             right_x = clock_x - 10.0;
+        }
+
+        // Caffeine pill (cup + remaining time / ∞)
+        if let Some(caf) = state.caffeine {
+            let label = caf.label();
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.0,
+                with_alpha(state.colors.text_primary, alpha),
+            );
+            let tw = self.text.measure_width(&label, &st);
+            let pill_w = tw + 28.0;
+            right_x -= pill_w;
+            fill_rounded_rect(
+                &mut pm,
+                right_x,
+                cy - 9.0,
+                pill_w,
+                18.0,
+                9.0,
+                with_alpha(Color::WHITE, 0.09 * alpha),
+                scale,
+                clip,
+            );
+            crate::render::launcher::draw_glyph(
+                &mut pm,
+                crate::launcher::Glyph::Cup,
+                right_x + 10.5,
+                cy,
+                12.0,
+                with_alpha(state.colors.accent, alpha),
+                scale,
+                clip,
+            );
+            self.text.draw_text_centered_y(
+                &mut pm,
+                &label,
+                right_x + 19.0,
+                cy - 9.0,
+                18.0,
+                scale,
+                &st,
+                clip,
+            );
+            right_x -= 6.0;
         }
 
         // Unread notification history badge (subtle monochrome dot + count)
@@ -664,81 +820,134 @@ impl Renderer {
             right_x -= 4.0;
         }
 
-        // Center stage: reserve eye anchor for persistent Concept B shadow-cat eyes + optional question pill
+        // Center stage: the crab eyes hang below the shell's center; the gap above them
+        // hosts the optional companion speech pill.
         if state.config.companion.enabled {
             let gap_left = cursor_x + 4.0;
             let gap_right = right_x - 2.0;
             let gap_w = gap_right - gap_left;
-            if gap_w >= 34.0 {
-                if let Some(ref question) = state.companion_question {
-                    if gap_w >= 96.0 {
-                        let eyes_cx = gap_left + 19.5;
-                        let pill_x = eyes_cx + 24.5;
-                        let pill_w = (gap_right - pill_x - 2.0).max(40.0);
-                        let pill_h = 19.0;
-                        let pill_y = cy - pill_h * 0.5;
-                        let q_hov = state.hovered_action == Some(HitAction::DismissQuestion);
-                        fill_rounded_rect(
-                            &mut pm,
-                            pill_x,
-                            pill_y,
-                            pill_w,
-                            pill_h,
-                            pill_h * 0.5,
-                            with_alpha(
-                                Color::WHITE,
-                                if q_hov { 0.14 * alpha } else { 0.08 * alpha },
-                            ),
-                            scale,
-                            clip,
-                        );
-                        let q_max = (pill_w - 16.0).max(24.0);
-                        let q_style = TextStyle::regular(
-                            &state.config.appearance.font_family,
-                            10.5,
-                            with_alpha(state.colors.text_primary, 0.94 * alpha),
-                        )
-                        .with_max_width(q_max);
-                        let qw = self.text.measure_width(question, &q_style).min(q_max);
-                        self.text.draw_text_centered_y(
-                            &mut pm,
-                            question,
-                            pill_x + (pill_w - qw) * 0.5,
-                            pill_y,
-                            pill_h,
-                            scale,
-                            &q_style,
-                            clip,
-                        );
-                        if interactive {
-                            state.hit_regions.push(HitRegion {
-                                rect: RectF::new(pill_x, 0.0, pill_w, geom.height),
-                                action: HitAction::DismissQuestion,
-                            });
-                        }
-                        return Some(EyeAnchor {
-                            cx: eyes_cx,
-                            cy,
-                            eye_scale: 0.94,
-                            curious_floor: 0.78,
+            let mut curious_floor = 0.0;
+            if let Some(ref question) = state.companion_question {
+                if gap_w >= 72.0 {
+                    let pill_h = 19.0;
+                    let pill_y = cy - pill_h * 0.5;
+                    let q_max = (gap_w - 16.0).max(24.0);
+                    let q_style = TextStyle::regular(
+                        &state.config.appearance.font_family,
+                        10.5,
+                        with_alpha(state.colors.text_primary, 0.94 * alpha),
+                    )
+                    .with_max_width(q_max);
+                    let qw = self.text.measure_width(question, &q_style).min(q_max);
+                    let pill_w = (qw + 18.0).min(gap_w);
+                    let half = pill_w * 0.5;
+                    let lo = gap_left + half;
+                    let hi = (gap_right - half).max(lo);
+                    let pill_cx = geom.center_x.clamp(lo, hi);
+                    let pill_x = pill_cx - half;
+                    let q_hov = state.hovered_action == Some(HitAction::DismissQuestion);
+                    fill_rounded_rect(
+                        &mut pm,
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        pill_h * 0.5,
+                        with_alpha(
+                            Color::WHITE,
+                            if q_hov { 0.14 * alpha } else { 0.08 * alpha },
+                        ),
+                        scale,
+                        clip,
+                    );
+                    self.text.draw_text_centered_y(
+                        &mut pm,
+                        question,
+                        pill_x + (pill_w - qw) * 0.5,
+                        pill_y,
+                        pill_h,
+                        scale,
+                        &q_style,
+                        clip,
+                    );
+                    if interactive {
+                        state.hit_regions.push(HitRegion {
+                            rect: RectF::new(pill_x, 0.0, pill_w, geom.height),
+                            action: HitAction::DismissQuestion,
                         });
                     }
+                    curious_floor = 0.78;
                 }
-
-                let half_eye = (gap_w * 0.5).min(19.0);
-                let lo = gap_left + half_eye;
-                let hi = (gap_right - half_eye).max(lo);
-                let eyes_cx = ((gap_left + gap_right) * 0.5).clamp(lo, hi);
-                let eye_scale = (gap_w / 38.0).clamp(0.84, 1.0);
-                return Some(EyeAnchor {
-                    cx: eyes_cx,
-                    cy,
-                    eye_scale,
-                    curious_floor: 0.0,
-                });
             }
+            return Some(EyeAnchor {
+                cx: geom.center_x,
+                socket_y: geom.height - 0.5,
+                eye_scale: 1.12,
+                curious_floor,
+                flip: 0.0,
+            });
         }
         None
+    }
+
+    /// Draw the far-left RAM and far-right CPU crab arms hanging from the shell's corners.
+    fn render_crab_arms(
+        &mut self,
+        state: &mut NotchState,
+        geom: &NotchGeometry,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let (r, _) = geom.clamped_radii();
+        let shoulder_y = geom.height - 2.0;
+        let inset = (r * 0.62).clamp(5.0, 14.0);
+        let tuck = state.springs.eye_sleepy.unit_clamped();
+        let snap = state.springs.claw_snap.unit_clamped();
+        let interactive = matches!(state.mode, NotchMode::Idle);
+        let shell = state.colors.background_bottom;
+        let mut pm = self.pixmap.as_mut();
+        for is_cpu in [false, true] {
+            let (side, x, lvl_spring, pct) = if is_cpu {
+                (
+                    1.0,
+                    geom.right() - inset,
+                    &state.springs.cpu_level,
+                    state.telemetry.cpu_percent,
+                )
+            } else {
+                (
+                    -1.0,
+                    geom.left() + inset,
+                    &state.springs.ram_level,
+                    state.telemetry.ram_percent,
+                )
+            };
+            let level = if lvl_spring.current > 0.001 || lvl_spring.target > 0.001 {
+                lvl_spring.unit_clamped()
+            } else {
+                (pct / 100.0).clamp(0.0, 1.0)
+            };
+            let hovered = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu });
+            let arm = CrabArm {
+                shoulder: (x, shoulder_y),
+                side,
+                level,
+                tuck,
+                snap,
+                hovered,
+            };
+            let col = meter_load_color(pct, state.colors.accent);
+            if let Some(b) = draw_crab_arm(&mut pm, &arm, col, shell, alpha, scale) {
+                let rect = RectF::new(b.x0, b.y0.max(0.0), b.width(), b.height());
+                state.appendage_rects.push(rect);
+                if interactive {
+                    state.hit_regions.push(HitRegion {
+                        rect,
+                        action: HitAction::TelemetryBar { is_cpu },
+                    });
+                }
+            }
+        }
     }
 
     /// Render the Expanded Hub shell (Header + Segmented Tabs + active tab body).
@@ -908,9 +1117,10 @@ impl Renderer {
                 let eye_scale = (hub_gap / 38.0).clamp(0.84, 0.96);
                 hub_eye_anchor = Some(EyeAnchor {
                     cx: eyes_cx,
-                    cy: header_cy,
+                    socket_y: y + header_h + 1.0,
                     eye_scale,
                     curious_floor: 0.0,
+                    flip: 1.0,
                 });
             }
         }
@@ -1109,69 +1319,192 @@ impl Renderer {
         let elevated = with_alpha(state.colors.surface_elevated, alpha);
         let track_bg = Color::from_rgba(1.0, 1.0, 1.0, 0.11).unwrap();
 
-        // 1. MPRIS Media Card (when active, cohesive monochrome accent)
-        if state.config.modules.media && state.media.active {
-            let card_h = 50.0;
-            fill_rounded_rect(
-                &mut pm, inner_x, y, inner_w, card_h, 11.0, elevated, scale, clip,
-            );
+        // 0. Quick tools row: Caffeine | Pomodoro | Clipboard | Power
+        {
+            let tile_h = 42.0;
+            let gap = 6.0;
+            let tile_w = ((inner_w - gap * 3.0) / 4.0).max(40.0);
+            let caffeine_label = state
+                .caffeine
+                .map(|c| format!("Açık · {}", c.label()))
+                .unwrap_or_else(|| "Kapalı".into());
+            let timer_label = state
+                .timer
+                .as_ref()
+                .map(|t| t.label())
+                .unwrap_or_else(|| format!("{} dk", state.config.tools.pomodoro_minutes));
+            let clip_label = format!("{} öğe", state.clipboard.len());
+            let tiles = [
+                (
+                    crate::launcher::Glyph::Cup,
+                    "Kafein",
+                    caffeine_label,
+                    HitAction::ToggleCaffeine,
+                    state.caffeine.is_some(),
+                ),
+                (
+                    crate::launcher::Glyph::Timer,
+                    "Pomodoro",
+                    timer_label,
+                    HitAction::ToggleTimer,
+                    state.timer.is_some(),
+                ),
+                (
+                    crate::launcher::Glyph::Clipboard,
+                    "Pano",
+                    clip_label,
+                    HitAction::OpenLauncherTab(crate::launcher::LauncherTab::Clipboard),
+                    false,
+                ),
+                (
+                    crate::launcher::Glyph::Power,
+                    "Güç",
+                    "Kilitle, kapat…".to_string(),
+                    HitAction::OpenLauncherTab(crate::launcher::LauncherTab::Power),
+                    false,
+                ),
+            ];
+            for (i, (glyph, title, sub, action, on)) in tiles.into_iter().enumerate() {
+                let tx = inner_x + i as f32 * (tile_w + gap);
+                let hov = state.hovered_action == Some(action);
+                let (bg, fg, fg2) = if on {
+                    (
+                        with_alpha(Color::from_rgba8(236, 237, 242, 255), alpha),
+                        with_alpha(Color::from_rgba8(11, 12, 15, 255), alpha),
+                        with_alpha(Color::from_rgba8(60, 62, 70, 255), alpha),
+                    )
+                } else {
+                    (
+                        with_alpha(Color::WHITE, if hov { 0.11 } else { 0.06 } * alpha),
+                        primary,
+                        secondary,
+                    )
+                };
+                fill_rounded_rect(&mut pm, tx, y, tile_w, tile_h, 12.0, bg, scale, clip);
+                crate::render::launcher::draw_glyph(
+                    &mut pm,
+                    glyph,
+                    tx + 15.0,
+                    y + tile_h * 0.5,
+                    15.0,
+                    fg,
+                    scale,
+                    clip,
+                );
+                let tw = (tile_w - 32.0).max(20.0);
+                let st = TextStyle::semibold(&font, 11.0, fg).with_max_width(tw);
+                self.text
+                    .draw_text(&mut pm, title, tx + 28.0, y + 6.0, scale, &st, clip);
+                let st2 = TextStyle::regular(&font, 9.5, fg2).with_max_width(tw);
+                self.text
+                    .draw_text(&mut pm, &sub, tx + 28.0, y + 22.0, scale, &st2, clip);
+                if interactive {
+                    state.hit_regions.push(HitRegion {
+                        rect: RectF::new(tx, y, tile_w, tile_h),
+                        action,
+                    });
+                }
+            }
+            y += tile_h + 8.0;
+        }
 
-            let badge_x = inner_x + 10.0;
+        // 1. MPRIS Media Card: album art, ambient glow, drag-to-seek scrubber
+        if state.config.modules.media && state.media.active {
+            let card_h = 84.0;
+            let art = state.album_art.clone();
             fill_rounded_rect(
-                &mut pm,
-                badge_x - 2.0,
-                y + 9.0,
-                25.0,
-                22.0,
-                6.5,
-                with_alpha(accent, 0.14 * alpha),
-                scale,
-                clip,
+                &mut pm, inner_x, y, inner_w, card_h, 14.0, elevated, scale, clip,
             );
-            draw_equalizer(
-                &mut pm,
-                badge_x + 1.8,
-                y + 20.0,
-                state.eq_bar_levels(),
-                with_alpha(accent, alpha),
-                scale,
-                clip,
-            );
+            // Ambient glow: the cover's dominant colour bleeds softly into the
+            // card from behind the artwork (kept inside the card's rounded rect).
+            if let Some(ref a) = art {
+                fill_rounded_rect_glow(
+                    &mut pm,
+                    (inner_x, y, inner_w, card_h),
+                    14.0,
+                    (inner_x + 38.0, y + card_h * 0.5),
+                    inner_w * 0.62,
+                    card_h * 1.05,
+                    with_alpha(a.dominant, 0.30 * alpha),
+                    scale,
+                    clip,
+                );
+            }
+
+            let art_sz = 56.0;
+            let art_x = inner_x + 10.0;
+            let art_y = y + 9.0;
+            if let Some(ref a) = art {
+                draw_rgba_rounded(
+                    &mut pm, &a.image, art_x, art_y, art_sz, 10.0, alpha, scale, clip,
+                );
+                stroke_rounded_rect(
+                    &mut pm,
+                    art_x + 0.5,
+                    art_y + 0.5,
+                    art_sz - 1.0,
+                    art_sz - 1.0,
+                    9.0,
+                    1.0,
+                    with_alpha(Color::WHITE, 0.10 * alpha),
+                    scale,
+                    clip,
+                );
+            } else {
+                fill_rounded_rect(
+                    &mut pm,
+                    art_x,
+                    art_y,
+                    art_sz,
+                    art_sz,
+                    10.0,
+                    with_alpha(accent, 0.12 * alpha),
+                    scale,
+                    clip,
+                );
+                draw_equalizer(
+                    &mut pm,
+                    art_x + art_sz * 0.5 - 9.0,
+                    art_y + art_sz * 0.5,
+                    state.eq_bar_levels(),
+                    with_alpha(accent, alpha),
+                    scale,
+                    clip,
+                );
+            }
 
             let controls_w = 86.0;
-            let text_x = inner_x + 41.0;
-            let text_max_w = (inner_w - 41.0 - controls_w - 10.0).max(40.0);
-
+            let text_x = art_x + art_sz + 11.0;
+            let text_max_w = (inner_x + inner_w - controls_w - 10.0 - text_x).max(40.0);
             let title = if state.media.title.is_empty() {
                 state.media.player_name.as_str()
             } else {
                 state.media.title.as_str()
             };
-            let title_style = TextStyle::semibold(&font, 12.0, primary).with_max_width(text_max_w);
+            let title_style = TextStyle::semibold(&font, 13.0, primary).with_max_width(text_max_w);
             self.text
-                .draw_text(&mut pm, title, text_x, y + 6.0, scale, &title_style, clip);
-
+                .draw_text(&mut pm, title, text_x, y + 9.0, scale, &title_style, clip);
             let subtitle = if state.media.artist.is_empty() {
                 state.media.player_name.as_str()
             } else {
                 state.media.artist.as_str()
             };
-            let sub_style = TextStyle::regular(&font, 10.5, secondary).with_max_width(text_max_w);
+            let sub_style = TextStyle::regular(&font, 11.0, secondary).with_max_width(text_max_w);
             self.text
-                .draw_text(&mut pm, subtitle, text_x, y + 21.0, scale, &sub_style, clip);
+                .draw_text(&mut pm, subtitle, text_x, y + 27.0, scale, &sub_style, clip);
 
-            let btn_y = y + 8.0;
-            let btn_size = 24.0;
+            let btn_y = y + 10.0;
+            let btn_size = 26.0;
             let btns_start = inner_x + inner_w - controls_w - 4.0;
             let buttons = [
                 (btns_start, HitAction::MediaPrev),
-                (btns_start + 28.0, HitAction::MediaPlayPause),
-                (btns_start + 56.0, HitAction::MediaNext),
+                (btns_start + 29.0, HitAction::MediaPlayPause),
+                (btns_start + 58.0, HitAction::MediaNext),
             ];
             for (bx, action) in buttons {
                 let is_hov = state.hovered_action == Some(action);
                 let bg = if action == HitAction::MediaPlayPause {
-                    with_alpha(accent, if is_hov { 0.28 * alpha } else { 0.18 * alpha })
+                    with_alpha(accent, if is_hov { 0.34 * alpha } else { 0.22 * alpha })
                 } else if is_hov {
                     with_alpha(Color::WHITE, 0.12 * alpha)
                 } else {
@@ -1179,7 +1512,7 @@ impl Renderer {
                 };
                 if bg.alpha() > 0.004 {
                     fill_rounded_rect(
-                        &mut pm, bx, btn_y, btn_size, btn_size, 12.0, bg, scale, clip,
+                        &mut pm, bx, btn_y, btn_size, btn_size, 13.0, bg, scale, clip,
                     );
                 }
                 let cx = bx + btn_size * 0.5;
@@ -1211,33 +1544,136 @@ impl Renderer {
                 }
             }
 
-            let prog_x = inner_x + 11.0;
-            let prog_w = inner_w - 22.0;
-            let prog_y = y + card_h - 8.0;
+            // Scrubber (drag to seek)
+            let prog_x = text_x;
+            let prog_w = (inner_x + inner_w - 12.0 - prog_x).max(40.0);
+            let prog_y = y + card_h - 22.0;
+            let dragging = state.seek_preview.is_some();
+            let frac = state
+                .seek_preview
+                .unwrap_or_else(|| state.springs.media_progress.unit_clamped());
             fill_rounded_rect(
                 &mut pm,
                 prog_x,
                 prog_y,
                 prog_w,
-                2.8,
-                1.4,
-                with_alpha(Color::WHITE, 0.11 * alpha),
+                4.0,
+                2.0,
+                with_alpha(Color::WHITE, 0.12 * alpha),
                 scale,
                 clip,
             );
-            let frac = state.springs.media_progress.unit_clamped();
-            if frac > 0.005 {
+            if frac > 0.003 {
                 fill_rounded_rect(
                     &mut pm,
                     prog_x,
                     prog_y,
-                    (prog_w * frac).max(3.0),
-                    2.8,
-                    1.4,
-                    with_alpha(accent, alpha),
+                    (prog_w * frac).max(4.0),
+                    4.0,
+                    2.0,
+                    with_alpha(primary, alpha),
                     scale,
                     clip,
                 );
+            }
+            let seek_hov = matches!(state.hovered_action, Some(HitAction::MediaSeek { .. }));
+            if state.media.length_us > 0 {
+                let hx = prog_x + prog_w * frac;
+                let r = if dragging {
+                    7.0
+                } else if seek_hov {
+                    5.5
+                } else {
+                    4.5
+                };
+                if dragging {
+                    fill_circle(
+                        &mut pm,
+                        hx,
+                        prog_y + 2.0,
+                        r + 4.0,
+                        with_alpha(Color::WHITE, 0.14 * alpha),
+                        scale,
+                        clip,
+                    );
+                }
+                fill_circle(
+                    &mut pm,
+                    hx,
+                    prog_y + 2.0,
+                    r,
+                    with_alpha(Color::WHITE, alpha),
+                    scale,
+                    clip,
+                );
+                let len_s = state.media.length_us as f64 / 1e6;
+                let pos_s = len_s * f64::from(frac);
+                let fmt = |t: f64| {
+                    let t = t.max(0.0) as u64;
+                    format!("{}:{:02}", t / 60, t % 60)
+                };
+                let t_style = TextStyle::regular(&font, 9.5, secondary);
+                self.text.draw_text(
+                    &mut pm,
+                    &fmt(pos_s),
+                    prog_x,
+                    prog_y + 6.0,
+                    scale,
+                    &t_style,
+                    clip,
+                );
+                let rem = format!("-{}", fmt(len_s - pos_s));
+                let rw = self.text.measure_width(&rem, &t_style);
+                self.text.draw_text(
+                    &mut pm,
+                    &rem,
+                    prog_x + prog_w - rw,
+                    prog_y + 6.0,
+                    scale,
+                    &t_style,
+                    clip,
+                );
+                if dragging {
+                    let lbl = fmt(pos_s);
+                    let bubble = TextStyle::semibold(
+                        &font,
+                        10.0,
+                        with_alpha(Color::from_rgba8(11, 12, 15, 255), alpha),
+                    );
+                    let bw = self.text.measure_width(&lbl, &bubble) + 10.0;
+                    let bx = (hx - bw * 0.5)
+                        .clamp(prog_x - 4.0, (prog_x + prog_w - bw + 4.0).max(prog_x - 4.0));
+                    fill_rounded_rect(
+                        &mut pm,
+                        bx,
+                        prog_y - 22.0,
+                        bw,
+                        16.0,
+                        6.0,
+                        with_alpha(Color::from_rgba8(236, 237, 242, 255), alpha),
+                        scale,
+                        clip,
+                    );
+                    self.text.draw_text_centered_y(
+                        &mut pm,
+                        &lbl,
+                        bx + 5.0,
+                        prog_y - 22.0,
+                        16.0,
+                        scale,
+                        &bubble,
+                        clip,
+                    );
+                }
+                if interactive {
+                    state.hit_regions.push(HitRegion {
+                        rect: RectF::new(prog_x - 6.0, prog_y - 8.0, prog_w + 12.0, 20.0),
+                        action: HitAction::MediaSeek {
+                            x: prog_x,
+                            w: prog_w,
+                        },
+                    });
+                }
             }
 
             y += card_h + 7.0;
@@ -3321,8 +3757,9 @@ impl Renderer {
         let eye_anchor = if state.config.companion.enabled {
             Some(EyeAnchor {
                 cx: geom.center_x,
-                cy: 15.0 + slide_y * 0.35,
-                eye_scale: 0.96,
+                socket_y: 24.0 + slide_y * 0.35,
+                eye_scale: 0.92,
+                flip: 1.0,
                 curious_floor: if state.active_notification.is_some() {
                     0.45
                 } else {
@@ -3491,9 +3928,10 @@ impl Renderer {
         let eye_anchor = if state.config.companion.enabled {
             Some(EyeAnchor {
                 cx: geom.center_x,
-                cy: 13.5 + slide_y * 0.35,
-                eye_scale: 0.82,
+                socket_y: geom.height - 0.5,
+                eye_scale: 0.9,
                 curious_floor: 0.0,
+                flip: 0.0,
             })
         } else {
             None
@@ -3507,11 +3945,8 @@ impl Renderer {
         let pad_x = 18.0;
         let inner_x = geom.left() + pad_x;
         let inner_w = (geom.width - pad_x * 2.0).max(80.0);
-        let osd_top = if state.config.companion.enabled {
-            18.0
-        } else {
-            0.0
-        };
+        // Crab eyes hang *below* the OSD pill, so the pill keeps its full height.
+        let osd_top = 0.0;
         let osd_band_h = (geom.height - osd_top).max(24.0);
         let cy = osd_top + osd_band_h * 0.5 + slide_y;
         let font = state.config.appearance.font_family.clone();
@@ -3838,6 +4273,7 @@ mod tests {
             playing: false,
             position_us: 45_000_000,
             length_us: 240_000_000,
+            ..MediaState::default()
         };
         state.network = NetworkState {
             nmcli_available: true,
@@ -4031,13 +4467,27 @@ mod tests {
                 .current_geometry()
                 .logical_paint_bounds()
                 .clamp(bw, bh);
+            // Hanging crab eyes & arms are legitimately painted below the shell; they are
+            // tracked as appendage rects (merged into damage + input regions).
+            let appendages: Vec<IntRect> = state
+                .appendage_rects
+                .iter()
+                .map(|r| {
+                    IntRect::new(
+                        r.x.floor() as i32 - 3,
+                        r.y.floor() as i32 - 3,
+                        r.w.ceil() as i32 + 6,
+                        r.h.ceil() as i32 + 6,
+                    )
+                })
+                .collect();
             let pix = renderer.pixmap.data();
             for y in 0..bh {
                 for x in 0..bw {
-                    let inside = x >= bounds.x
-                        && x < bounds.x + bounds.width
-                        && y >= bounds.y
-                        && y < bounds.y + bounds.height;
+                    let in_rect = |b: &IntRect| {
+                        x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+                    };
+                    let inside = in_rect(&bounds) || appendages.iter().any(in_rect);
                     if !inside {
                         let idx = ((y * bw + x) * 4) as usize;
                         assert_eq!(
@@ -4409,5 +4859,209 @@ mod tests {
         img_hub
             .save_png(format!("{out_dir}/barcrab_v6_dodge_right_hub.png"))
             .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn export_v018_previews() {
+        use crate::event::TrayIconRgba;
+        use crate::launcher::desktop::{DesktopAction, DesktopEntry};
+        use crate::launcher::{LauncherTab, PowerAction};
+        use crate::state::{AlbumArt, CaffeineState, TimerKind, TimerState};
+        use std::time::{Duration, Instant};
+        use tiny_skia::{PixmapPaint, Transform};
+
+        let out_dir = std::env::var("BARCRAB_PREVIEW_DIR").unwrap_or_else(|_| "/tmp".into());
+        let scale = 2i32;
+        let screen_w = 1280u32;
+
+        let mut state = NotchState::new(Config::default());
+        state.set_output_width(screen_w, true);
+        state.clock_text = "22:48".into();
+        state.date_text = "Pzt 30 Kas".into();
+        state.telemetry.cpu_percent = 63.0;
+        state.telemetry.ram_percent = 41.0;
+        state.telemetry.ram_used_gib = 6.6;
+        state.telemetry.ram_total_gib = 16.0;
+        state.sync_telemetry_springs();
+        state.workspaces = (1..=4)
+            .map(|i| WorkspaceInfo {
+                id: i,
+                label: i.to_string(),
+                output: None,
+                active: i == 1,
+                occupied: i <= 2,
+                urgent: false,
+            })
+            .collect();
+        let app = |name: &str, generic: &str, actions: Vec<DesktopAction>| DesktopEntry {
+            id: format!("{}.desktop", name.to_lowercase().replace(' ', "-")),
+            name: name.into(),
+            generic_name: generic.into(),
+            comment: String::new(),
+            keywords: String::new(),
+            exec: name.to_lowercase(),
+            icon: String::new(),
+            terminal: false,
+            path: PathBuf::from("/x"),
+            actions,
+        };
+        state.launcher.apps = vec![
+            app(
+                "Firefox",
+                "Web tarayıcı",
+                vec![DesktopAction {
+                    name: "Yeni özel pencere".into(),
+                    exec: "firefox --private-window".into(),
+                }],
+            ),
+            app("GNOME Firmware", "Aygıt yazılımı güncelleyici", vec![]),
+            app("Firewall Yapılandırması", "Sistem", vec![]),
+            app("File Roller", "Arşiv yöneticisi", vec![]),
+            app("Kitty", "Terminal", vec![]),
+        ];
+        state.launcher.apps_loaded = true;
+        for t in [
+            "git push origin main",
+            "barcrab ctl dodge toggle",
+            "bcd28a63914480f5802314d0163e6e95b663",
+            "https://github.com/mustafabayramguven/BarCrab",
+        ] {
+            state.clipboard.push(t.into());
+        }
+        // Synthetic warm album cover (no copyrighted art)
+        let mut px = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let sun = ((x as f32 - 24.0).powi(2) + (y as f32 - 22.0).powi(2)).sqrt() < 15.0;
+                let hill = y as f32 > 44.0 - 8.0 * ((x as f32) / 64.0 * 3.1).sin();
+                let c = if hill {
+                    [122u8, 59, 29]
+                } else if sun {
+                    [242, 193, 78]
+                } else {
+                    [217, 130, 43]
+                };
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let art = TrayIconRgba {
+            width: 64,
+            height: 64,
+            pixels: px,
+        };
+
+        let mut renderer = Renderer::new(state.canvas_width, state.canvas_height);
+        let settle = |state: &mut NotchState| {
+            for _ in 0..300 {
+                if !state.tick_animations(1.0 / 60.0) {
+                    break;
+                }
+            }
+        };
+        let shot = |renderer: &mut Renderer, state: &mut NotchState, h: u32, name: &str| {
+            // Some springs (claw rail) take their target from layout during
+            // render, so render once, let them settle, then capture.
+            renderer.render(state, scale);
+            for _ in 0..300 {
+                if !state.tick_animations(1.0 / 60.0) {
+                    break;
+                }
+            }
+            renderer.render(state, scale);
+            let mut desktop = Pixmap::new(screen_w * scale as u32, h * scale as u32).unwrap();
+            desktop.fill(Color::from_rgba8(36, 39, 46, 255));
+            let margin = state.surface_left_margin();
+            desktop.draw_pixmap(
+                margin * scale,
+                0,
+                renderer.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            desktop
+                .save_png(format!("{out_dir}/barcrab_v018_{name}.png"))
+                .unwrap();
+        };
+
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "1_idle");
+
+        state.dnd = true;
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "2_dnd");
+        state.dnd = false;
+
+        state.media = crate::event::MediaState {
+            active: true,
+            title: "Gece Treni".into(),
+            artist: "Kumsal Yankı".into(),
+            playing: true,
+            position_us: 102_000_000,
+            length_us: 245_000_000,
+            ..crate::event::MediaState::default()
+        };
+        state.album_art = Some(AlbumArt {
+            url: "file:///x".into(),
+            image: art,
+            dominant: Color::from_rgba8(217, 130, 43, 255),
+        });
+        state.springs.media_progress.snap(state.media.progress());
+        state.timer = Some(TimerState {
+            kind: TimerKind::Focus,
+            started: Instant::now() - Duration::from_secs(47),
+            total: Duration::from_secs(25 * 60),
+        });
+        state.caffeine = Some(CaffeineState {
+            since: Instant::now(),
+            until: Some(Instant::now() + Duration::from_secs(118 * 60)),
+        });
+        state.springs.eye_alert.set_target(1.0);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "3_playing_timer_caffeine");
+
+        state.set_mode(NotchMode::ExpandedHub);
+        state.set_hub_tab(HubTab::Controls);
+        state.seek_preview = Some(0.42);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4_hub_media");
+        state.seek_preview = None;
+        state.springs.eye_alert.set_target(0.0);
+
+        state.launcher.open(LauncherTab::Apps);
+        state.launcher.push_text("fir");
+        state.launcher.refresh(&state.clipboard);
+        state.set_mode(NotchMode::Launcher);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "5_spotlight_apps");
+
+        state.launcher.clear_query();
+        state.launcher.push_text("= 12 * 7 + 3");
+        state.launcher.push_calc_history("sqrt(2)", "1.414213562");
+        state.launcher.push_calc_history("2 ^ 10", "1024");
+        state.launcher.refresh(&state.clipboard);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "6_spotlight_calc");
+
+        state.launcher.set_tab(LauncherTab::Power);
+        state.launcher.refresh(&state.clipboard);
+        state.launcher.select(4);
+        let _ = state.launcher.press_power(PowerAction::Shutdown);
+        state.springs.eye_worried.set_target(1.0);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "7_spotlight_power");
+        state.springs.eye_worried.set_target(0.0);
+
+        state.launcher.set_tab(LauncherTab::Clipboard);
+        state.launcher.refresh(&state.clipboard);
+        state.launcher.select(1);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "8_spotlight_clipboard");
     }
 }

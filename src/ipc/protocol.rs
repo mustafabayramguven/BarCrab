@@ -58,6 +58,37 @@ pub enum DodgeAction {
     Toggle,
 }
 
+/// Generic on/off/toggle switch used by caffeine & chameleon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "minutes", rename_all = "kebab-case")]
+pub enum SwitchAction {
+    Toggle,
+    On,
+    Off,
+    /// Turn on for N minutes (caffeine only).
+    For(u32),
+}
+
+/// Pomodoro / countdown timer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "seconds", rename_all = "kebab-case")]
+pub enum TimerAction {
+    Pomodoro,
+    Break,
+    Countdown(u32),
+    Stop,
+    Toggle,
+}
+
+/// Clipboard ring action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardAction {
+    Show,
+    List,
+    Clear,
+}
+
 /// Top-level IPC control request sent by `barcrab ctl ...` / `barcrab dodge ...`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -90,6 +121,29 @@ pub enum ControlRequest {
     },
     Reload,
     Status,
+    /// Open/toggle the Spotlight mouth (`tab`: apps | clipboard | commands | power).
+    Launcher {
+        tab: Option<String>,
+        toggle: bool,
+        /// Prefill the search field (e.g. `=` for the calculator, `>` for commands).
+        #[serde(default)]
+        query: Option<String>,
+    },
+    Caffeine {
+        action: SwitchAction,
+    },
+    Timer {
+        action: TimerAction,
+    },
+    Power {
+        action: String,
+    },
+    Clipboard {
+        action: ClipboardAction,
+    },
+    Chameleon {
+        action: SwitchAction,
+    },
 }
 
 #[cfg(test)]
@@ -132,6 +186,26 @@ mod tests {
                 action: DodgeAction::Toggle,
             },
             ControlRequest::PokeCompanion,
+            ControlRequest::Launcher {
+                tab: Some("clipboard".into()),
+                toggle: true,
+                query: Some("=".into()),
+            },
+            ControlRequest::Caffeine {
+                action: SwitchAction::For(90),
+            },
+            ControlRequest::Timer {
+                action: TimerAction::Countdown(300),
+            },
+            ControlRequest::Power {
+                action: "lock".into(),
+            },
+            ControlRequest::Clipboard {
+                action: ClipboardAction::Clear,
+            },
+            ControlRequest::Chameleon {
+                action: SwitchAction::Toggle,
+            },
         ];
 
         for req in reqs {

@@ -1310,8 +1310,6 @@ pub fn draw_edge_meter_bar(
     }
 }
 
-pub use crate::eyes::draw_cat_eyes;
-
 /// Draw a compact premultiplied RGBA system tray icon scaled cleanly into `(x, y, size, size)`.
 pub fn draw_tray_icon_rgba(
     pixmap: &mut PixmapMut<'_>,
@@ -1338,4 +1336,105 @@ pub fn draw_tray_icon_rgba(
         ..PixmapPaint::default()
     };
     pixmap.draw_pixmap(0, 0, src, &paint, transform, clip);
+}
+
+/// Draw premultiplied RGBA pixels into a rounded rectangle (album covers, app icons).
+pub fn draw_rgba_rounded(
+    pixmap: &mut PixmapMut<'_>,
+    icon: &TrayIconRgba,
+    x: f32,
+    y: f32,
+    size: f32,
+    radius: f32,
+    opacity: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if opacity <= 0.01 || icon.width == 0 || icon.height == 0 || size <= 0.5 {
+        return;
+    }
+    let Some(src) = PixmapRef::from_bytes(&icon.pixels, icon.width, icon.height) else {
+        return;
+    };
+    let Some(path) = build_rounded_rect(x, y, size, size, radius) else {
+        return;
+    };
+    let sx = size / icon.width as f32;
+    let sy = size / icon.height as f32;
+    let pattern = tiny_skia::Pattern::new(
+        src,
+        tiny_skia::SpreadMode::Pad,
+        FilterQuality::Bilinear,
+        opacity.clamp(0.0, 1.0),
+        Transform::from_scale(sx, sy).post_translate(x, y),
+    );
+    let paint = Paint {
+        shader: pattern,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        clip,
+    );
+}
+
+/// Fill a rounded rectangle with an elliptical radial glow (`color` at the
+/// centre fading to transparent at `rx`/`ry`). The glow never leaves the
+/// rounded rect, so there are no hard rectangular edges.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect_glow(
+    pixmap: &mut PixmapMut<'_>,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    center: (f32, f32),
+    rx: f32,
+    ry: f32,
+    color: Color,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    let (x, y, w, h) = rect;
+    if color.alpha() <= 0.002 || w <= 0.0 || h <= 0.0 || rx <= 0.5 || ry <= 0.5 {
+        return;
+    }
+    let Some(path) = build_rounded_rect(x, y, w, h, radius) else {
+        return;
+    };
+    let Some(shader) = tiny_skia::RadialGradient::new(
+        tiny_skia::Point::from_xy(0.0, 0.0),
+        0.0,
+        tiny_skia::Point::from_xy(0.0, 0.0),
+        1.0,
+        vec![
+            tiny_skia::GradientStop::new(0.0, color),
+            tiny_skia::GradientStop::new(0.55, with_alpha_mul(color, 0.45)),
+            tiny_skia::GradientStop::new(1.0, with_alpha_mul(color, 0.0)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        Transform::from_scale(rx, ry).post_translate(center.0, center.1),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        clip,
+    );
+}
+
+fn with_alpha_mul(c: Color, k: f32) -> Color {
+    let mut c = c;
+    c.set_alpha((c.alpha() * k).clamp(0.0, 1.0));
+    c
 }

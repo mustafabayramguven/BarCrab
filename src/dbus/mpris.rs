@@ -32,6 +32,47 @@ impl MprisController {
         std::sync::Arc::clone(&self.active_bus)
     }
 
+    /// Seek to an absolute position: `SetPosition(trackid, pos)` with a relative `Seek` fallback.
+    pub async fn set_position(
+        &self,
+        conn: &Connection,
+        track_id: &str,
+        position_us: i64,
+        current_us: i64,
+    ) {
+        let target = self.active_bus.lock().ok().and_then(|g| g.clone());
+        let Some(bus) = target else {
+            return;
+        };
+        let Ok(dest) = BusName::try_from(bus.as_str()) else {
+            return;
+        };
+        if let Ok(path) = zbus::ObjectPath::try_from(track_id) {
+            if conn
+                .call_method(
+                    Some(dest.clone()),
+                    MPRIS_PATH,
+                    Some(MPRIS_PLAYER_IFACE),
+                    "SetPosition",
+                    &(path, position_us),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = conn
+            .call_method(
+                Some(dest),
+                MPRIS_PATH,
+                Some(MPRIS_PLAYER_IFACE),
+                "Seek",
+                &(position_us - current_us,),
+            )
+            .await;
+    }
+
     pub async fn send_player_method(&self, conn: &Connection, method: &str) {
         let target = self.active_bus.lock().ok().and_then(|g| g.clone());
         let Some(bus) = target else {
@@ -210,7 +251,7 @@ async fn query_player(conn: &Connection, bus_name: &str) -> Option<MediaState> {
 
     let position_us = props.get("Position").and_then(variant_as_i64).unwrap_or(0);
 
-    let (title, artist, length_us) = props
+    let meta = props
         .get("Metadata")
         .map(extract_metadata)
         .unwrap_or_default();
@@ -227,23 +268,36 @@ async fn query_player(conn: &Connection, bus_name: &str) -> Option<MediaState> {
         active: true,
         bus_name: bus_name.to_string(),
         player_name,
-        title,
-        artist,
+        title: meta.title,
+        artist: meta.artist,
         playing,
         position_us,
-        length_us,
+        length_us: meta.length_us,
+        art_url: meta.art_url,
+        track_id: meta.track_id,
     })
 }
 
-fn extract_metadata(meta_var: &OwnedVariant) -> (String, String, i64) {
+#[derive(Debug, Default)]
+struct TrackMeta {
+    title: String,
+    artist: String,
+    length_us: i64,
+    art_url: String,
+    track_id: String,
+}
+
+fn extract_metadata(meta_var: &OwnedVariant) -> TrackMeta {
     let v: &Variant<'_> = meta_var;
     let Variant::Dict(dict) = v else {
-        return (String::new(), String::new(), 0);
+        return TrackMeta::default();
     };
 
     let mut title = String::new();
     let mut artist = String::new();
     let mut length_us = 0i64;
+    let mut art_url = String::new();
+    let mut track_id = String::new();
 
     for (k, val) in dict.iter() {
         let Variant::Str(key_str) = k else {
@@ -274,11 +328,27 @@ fn extract_metadata(meta_var: &OwnedVariant) -> (String, String, i64) {
             "mpris:length" => {
                 length_us = variant_ref_as_i64(inner).unwrap_or(0);
             }
+            "mpris:artUrl" => {
+                if let Variant::Str(s) = inner {
+                    art_url = s.to_string();
+                }
+            }
+            "mpris:trackid" => match inner {
+                Variant::ObjectPath(p) => track_id = p.to_string(),
+                Variant::Str(s) => track_id = s.to_string(),
+                _ => {}
+            },
             _ => {}
         }
     }
 
-    (title, artist, length_us)
+    TrackMeta {
+        title,
+        artist,
+        length_us,
+        art_url,
+        track_id,
+    }
 }
 
 fn unwrap_variant<'a>(v: &'a Variant<'a>) -> &'a Variant<'a> {
