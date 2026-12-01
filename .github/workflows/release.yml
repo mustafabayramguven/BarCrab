@@ -45,10 +45,12 @@ jobs:
           PKG="barcrab-${TAG}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${PKG}"
           cp target/x86_64-unknown-linux-gnu/release/barcrab "dist/${PKG}/barcrab"
+          cp target/x86_64-unknown-linux-gnu/release/barcrab-lock "dist/${PKG}/barcrab-lock"
           cp contrib/config.toml "dist/${PKG}/config.toml"
+          cp contrib/lock.toml "dist/${PKG}/lock.toml"
           cp contrib/barcrab.service "dist/${PKG}/barcrab.service"
           cp README.md LICENSE "dist/${PKG}/"
-          chmod +x "dist/${PKG}/barcrab"
+          chmod +x "dist/${PKG}/barcrab" "dist/${PKG}/barcrab-lock"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
 

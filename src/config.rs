@@ -94,6 +94,14 @@ pub const ACCENT_SWATCHES: &[(&str, &str)] = &[
 ];
 
 /// Well-commented default configuration generated on first launch.
+/// Smallest Hub shell that fits the bento grid (Concept A + C).
+pub const HUB_MIN_WIDTH: u32 = 520;
+pub const HUB_MIN_HEIGHT: u32 = 362;
+/// Room the arms + slider pills need on both sides of the Hub shell.
+pub const HUB_LIMB_SPAN: u32 = 172;
+/// Room the scalloped edge + legs + page tabs need below the Hub shell.
+pub const HUB_LEG_SPAN: u32 = 84;
+
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r##"# BarCrab — Ultra-Lightweight Animated Wayland Dynamic Notch
 # Edit and save this file (or adjust inside the notch's Settings tab) for live hot-reload.
 
@@ -120,12 +128,13 @@ corner_radius = 18.0
 wing_radius = 14.0
 
 [geometry]
-# Compact idle notch dimensions (roomy center stage for cartoon eyes + edge RAM/CPU bars)
+# Compact idle notch dimensions (crab eyes hang below the center, RAM/CPU crab arms below the corners)
 compact_width = 286
 compact_height = 32
 # Expanded Control Hub dimensions (adapts smoothly to active sliders & tabs)
-expanded_width = 456
-expanded_height = 296
+# Hub (crab shell) body; the arms, slider pills and legs hang outside it
+expanded_width = 520
+expanded_height = 362
 # Interactive Notification morph dimensions
 notification_width = 368
 notification_height = 96
@@ -136,7 +145,8 @@ osd_height = 46
 exclusive_zone = 0
 # Wayland layer: "top" or "overlay"
 layer = "top"
-# Optional target monitor connector name (e.g. "DP-1", "eDP-1"); empty = compositor default
+# Target monitor: connector name ("DP-1", "eDP-1"), "" = compositor default,
+# "follow" = jump to the focused monitor (Hyprland/Niri), "all" = mirror the notch on every monitor
 output = ""
 # Open Expanded Hub on hover after a short dwell delay (click always toggles immediately)
 hover_opens_hub = true
@@ -147,6 +157,11 @@ hub_close_delay_ms = 360
 dodge_mode = "away_and_center"
 # Horizontal inset from screen edge when dodged to Left or Right (logical px)
 dodge_edge_padding = 20
+# Seconds until a dodged notch slides back to center (0 = stay until right-clicked again).
+# The countdown pauses while the cursor is over the notch or the spot it would return to.
+dodge_return_secs = 8
+# Spotlight mouth width (`barcrab ctl launcher`, bind it to Super+Space)
+launcher_width = 520
 
 [animation]
 # Presets: "snappy", "smooth", "bouncy"
@@ -187,16 +202,28 @@ kbd_device = ""
 # name = "Dell U2723QE"
 
 [wallpaper]
+# "builtin": BarCrab draws the wallpaper itself on every monitor (no swww/hyprpaper needed).
+# "external": hand the image to swww / awww / hyprpaper / swaybg or `command` instead.
+engine = "builtin"
 # Folder scanned lazily when opening the built-in Settings -> Wallpaper picker
 directory = "~/Pictures/Wallpapers"
-# Last applied wallpaper path
+# Last applied wallpaper path (PNG or JPEG)
 current = ""
-# Optional custom command template (leave empty to auto-detect swww / awww / hyprpaper / swaybg)
+# Placement: "fill" (crop to cover) | "fit" (letterbox) | "center" | "tile"
+mode = "fill"
+# Transition when the wallpaper changes: "grow" (circle from under the notch) | "fade" | "wipe" | "none"
+transition = "grow"
+transition_ms = 900
+# Letterbox / background colour for "fit" and "center"
+fill_color = "#0b0b0d"
+# Slideshow: switch to the next image in `directory` every N minutes (0 = off)
+slideshow_minutes = 0
+# engine = "external" only: custom command template (empty = auto-detect swww / awww / hyprpaper / swaybg)
 # Example: "swww img {path} --transition-type grow"
 command = ""
 
 [companion]
-# Minimalist pure-white shadow-cat eyes persistent across Idle, Expanded Hub, Notifications & OSD
+# Concept D crab eyes: hang below the compact notch, stand up in Hub / Spotlight / notifications
 enabled = true
 track_cursor = true
 blink = true
@@ -221,6 +248,21 @@ battery = true
 low_battery_threshold = 20
 telemetry = true
 osd_timeout_ms = 1800
+
+[tools]
+# Clipboard ring: last 25 text copies, kept in RAM only (ext/wlr data-control)
+clipboard = true
+# Pomodoro focus / break lengths in minutes (`barcrab ctl timer pomodoro`)
+pomodoro_minutes = 25
+break_minutes = 5
+# Default caffeine duration in minutes for `barcrab ctl caffeine` (0 = until toggled off)
+caffeine_minutes = 0
+# Chameleon: tint accent + surface from the current wallpaper (default: monochrome)
+chameleon = false
+# MPRIS album art (file:// directly, http(s):// via curl when installed)
+album_art = true
+# Widen the compact notch with cover + title while music plays
+now_playing_morph = true
 "##;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -234,6 +276,42 @@ pub struct Config {
     pub wallpaper: WallpaperConfig,
     pub companion: CompanionConfig,
     pub modules: ModulesConfig,
+    pub tools: ToolsConfig,
+}
+
+/// Quick tools: Caffeine (idle inhibit), Pomodoro / countdown, clipboard ring,
+/// Chameleon wallpaper theme and album art.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ToolsConfig {
+    /// Clipboard ring (last 25 text copies, RAM only) via ext/wlr data-control.
+    pub clipboard: bool,
+    /// Pomodoro focus length (minutes).
+    pub pomodoro_minutes: u32,
+    /// Pomodoro break length (minutes).
+    pub break_minutes: u32,
+    /// Default caffeine duration when toggled without an argument (0 = until turned off).
+    pub caffeine_minutes: u32,
+    /// Derive accent + surface tint from the current wallpaper (opt-in; default monochrome).
+    pub chameleon: bool,
+    /// Show MPRIS album art (`file://` read directly, `http(s)://` via `curl` if installed).
+    pub album_art: bool,
+    /// Widen the compact notch with cover + title while music plays.
+    pub now_playing_morph: bool,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            clipboard: true,
+            pomodoro_minutes: 25,
+            break_minutes: 5,
+            caffeine_minutes: 0,
+            chameleon: false,
+            album_art: true,
+            now_playing_morph: true,
+        }
+    }
 }
 
 impl Config {
@@ -302,6 +380,33 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
+    /// Linear blend between two themes (`t = 0` → `self`, `t = 1` → `other`).
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: Color, b: Color| {
+            Color::from_rgba(
+                a.red() + (b.red() - a.red()) * t,
+                a.green() + (b.green() - a.green()) * t,
+                a.blue() + (b.blue() - a.blue()) * t,
+                a.alpha() + (b.alpha() - a.alpha()) * t,
+            )
+            .unwrap_or(a)
+        };
+        Self {
+            background: mix(self.background, other.background),
+            background_bottom: mix(self.background_bottom, other.background_bottom),
+            border: mix(self.border, other.border),
+            surface_elevated: mix(self.surface_elevated, other.surface_elevated),
+            accent: mix(self.accent, other.accent),
+            accent_secondary: mix(self.accent_secondary, other.accent_secondary),
+            text_primary: mix(self.text_primary, other.text_primary),
+            text_secondary: mix(self.text_secondary, other.text_secondary),
+            urgency_low: mix(self.urgency_low, other.urgency_low),
+            urgency_normal: mix(self.urgency_normal, other.urgency_normal),
+            urgency_critical: mix(self.urgency_critical, other.urgency_critical),
+        }
+    }
+
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             background: parse_hex_color(&cfg.appearance.background)
@@ -360,6 +465,9 @@ pub struct GeometryConfig {
     pub hub_close_delay_ms: u64,
     pub dodge_mode: DodgeMode,
     pub dodge_edge_padding: u32,
+    pub dodge_return_secs: u32,
+    /// Spotlight mouth width (logical px).
+    pub launcher_width: u32,
 }
 
 impl Default for GeometryConfig {
@@ -367,8 +475,8 @@ impl Default for GeometryConfig {
         Self {
             compact_width: 286,
             compact_height: 32,
-            expanded_width: 456,
-            expanded_height: 296,
+            expanded_width: 520,
+            expanded_height: 362,
             notification_width: 368,
             notification_height: 96,
             osd_width: 276,
@@ -381,6 +489,8 @@ impl Default for GeometryConfig {
             hub_close_delay_ms: 360,
             dodge_mode: DodgeMode::AwayAndCenter,
             dodge_edge_padding: 20,
+            dodge_return_secs: 8,
+            launcher_width: 520,
         }
     }
 }
@@ -388,21 +498,33 @@ impl Default for GeometryConfig {
 impl GeometryConfig {
     /// Compute the fixed transparent Wayland layer canvas dimensions large enough
     /// to accommodate every notch state, wings, overshoot, and soft outer shadow.
+    /// Hub shell width: never narrower than the bento grid needs.
+    pub fn hub_width(&self) -> u32 {
+        self.expanded_width.clamp(HUB_MIN_WIDTH, 760)
+    }
+
+    /// Hub shell height: never shorter than the bento grid needs.
+    pub fn hub_height(&self) -> u32 {
+        self.expanded_height.clamp(HUB_MIN_HEIGHT, 470)
+    }
+
     pub fn canvas_size(&self, wing_radius: f32) -> (u32, u32) {
         let max_w = self
             .compact_width
-            .max(self.expanded_width)
+            .max(self.hub_width() + HUB_LIMB_SPAN)
             .max(self.notification_width)
-            .max(self.osd_width);
+            .max(self.osd_width)
+            .max(self.launcher_width.clamp(360, 720));
         let max_h = self
             .compact_height
             .max(self.expanded_height + 150)
+            .max(self.hub_height() + HUB_LEG_SPAN)
             .max(self.notification_height)
             .max(self.osd_height);
 
         let wing_pad = (wing_radius.ceil() as u32) * 2;
-        let width = (max_w + wing_pad + 64).clamp(520, 960);
-        let height = (max_h + 36).clamp(340, 560);
+        let width = (max_w + wing_pad + 64).clamp(520, 1000);
+        let height = (max_h + 36).clamp(340, 580);
         (width, height)
     }
 }
@@ -497,16 +619,35 @@ impl Default for BrightnessConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WallpaperConfig {
+    pub engine: String,
     pub directory: String,
     pub current: String,
+    pub mode: String,
+    pub transition: String,
+    pub transition_ms: u32,
+    pub fill_color: String,
+    pub slideshow_minutes: u32,
     pub command: String,
+}
+
+impl WallpaperConfig {
+    /// Is the built-in engine (not swww / hyprpaper / swaybg) in charge?
+    pub fn builtin(&self) -> bool {
+        !self.engine.trim().eq_ignore_ascii_case("external")
+    }
 }
 
 impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
+            engine: "builtin".into(),
             directory: "~/Pictures/Wallpapers".into(),
             current: String::new(),
+            mode: "fill".into(),
+            transition: "grow".into(),
+            transition_ms: 900,
+            fill_color: "#0b0b0d".into(),
+            slideshow_minutes: 0,
             command: String::new(),
         }
     }

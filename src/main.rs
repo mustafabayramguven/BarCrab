@@ -8,6 +8,12 @@ use barcrab::cli::{parse_args, CliAction, HELP_TEXT};
 use barcrab::{app, config, ipc, lock};
 
 fn main() -> ExitCode {
+    // Internal helper: the wallpaper engine decodes images in a short-lived child process
+    // so decoder memory (and any decoder crash) never touches the bar itself.
+    if std::env::args().nth(1).as_deref() == Some(barcrab::wallengine::decode::CHILD_ARG) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return ExitCode::from(barcrab::wallengine::decode::child_main(&args));
+    }
     let action = match parse_args(std::env::args()) {
         Ok(a) => a,
         Err(err) => {

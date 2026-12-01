@@ -500,7 +500,13 @@ fn run_cursor_tracker(cmd_socket: &Path, target_output: Arc<Mutex<String>>, tx: 
                 let notch_x = mx + mw * 0.5;
                 let norm_x = ((cx - notch_x) / (mw * 0.45).max(1.0)).clamp(-1.0, 1.0);
                 let norm_y = ((cy - my) / (mh * 0.72).max(1.0)).clamp(0.0, 1.0);
-                if tx.send(AppEvent::CursorMoved { norm_x, norm_y }).is_err() {
+                let ev = AppEvent::CursorMoved {
+                    norm_x,
+                    norm_y,
+                    local_x: cx - mx,
+                    local_y: cy - my,
+                };
+                if tx.send(ev).is_err() {
                     return;
                 }
             } else {

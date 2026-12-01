@@ -70,7 +70,6 @@ pub struct NotificationHistoryEntry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HitAction {
     Workspace(i64),
-    SelectTab(HubTab),
     ToggleDnd,
     MediaPrev,
     MediaPlayPause,
@@ -78,11 +77,6 @@ pub enum HitAction {
     AudioMute,
     AudioMicMute,
     AudioCycleSink,
-    AudioSlider { x: f32, w: f32 },
-    InternalBrightnessSlider { x: f32, w: f32 },
-    ExternalBrightnessSlider { bus: u8, x: f32, w: f32 },
-    KbdBacklightLevel { level: u32 },
-    KbdBacklightSlider { x: f32, w: f32 },
     // Network tab actions
     WifiToggle,
     BluetoothToggle,
@@ -91,15 +85,12 @@ pub enum HitAction {
     // Settings tab actions (Theme, Accent color, Opacity, Animation, Monitor, Companion, Wallpaper)
     ApplyThemePreset(usize),
     SelectAccentSwatch(usize),
-    AccentHueSlider { x: f32, w: f32 },
-    BgOpacitySlider { x: f32, w: f32 },
     SetAnimPreset(AnimationPreset),
     SelectOutput(Option<usize>),
     ToggleCompanion,
-    WallpaperPrev,
-    WallpaperNext,
     WallpaperBrowse,
-    WallpaperSelect(usize),
+    WallpaperCycleMode,
+    WallpaperCycleTransition,
     // Companion, Edge Telemetry Meters & System Tray
     PokeCompanion,
     DismissQuestion,
@@ -110,12 +101,20 @@ pub enum HitAction {
     CalendarNextMonth,
     CalendarToday,
     // Alerts (notification history) tab actions
-    HistoryPrevPage,
-    HistoryNextPage,
     HistoryDismiss(usize),
     HistoryClearAll,
     // Notification
     NotificationPrimary,
+    // Spotlight launcher
+    LauncherTab(crate::launcher::LauncherTab),
+    LauncherRow(usize),
+    // Tray (DBusMenu) menu
+    TrayMenuRow(usize),
+    TrayMenuBack,
+    // Quick tools & media
+    ToggleCaffeine,
+    ToggleTimer,
+    OpenLauncherTab(crate::launcher::LauncherTab),
 }
 
 /// Registered interactive hit region populated during frame layout.
@@ -134,6 +133,7 @@ pub enum DragTarget {
     KbdBacklight { x: f32, w: f32 },
     AccentHue { x: f32, w: f32 },
     BgOpacity { x: f32, w: f32 },
+    MediaSeek { x: f32, w: f32 },
 }
 
 /// Transient OSD display payload.
@@ -152,6 +152,110 @@ pub enum NotchMode {
     Notification,
     ExpandedHub,
     TransientOsd(OsdKind),
+    /// Spotlight / command palette: the crab opens its mouth.
+    Launcher,
+    /// A tray item's DBusMenu, drawn inside the notch.
+    TrayMenu,
+}
+
+/// Pomodoro / countdown timer kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerKind {
+    Focus,
+    Break,
+    Countdown,
+}
+
+/// A running timer shown as a live pill in the compact notch.
+#[derive(Debug, Clone)]
+pub struct TimerState {
+    pub kind: TimerKind,
+    pub started: Instant,
+    pub total: Duration,
+}
+
+impl TimerState {
+    pub fn remaining(&self) -> Duration {
+        self.total.saturating_sub(self.started.elapsed())
+    }
+
+    /// Remaining fraction `1.0 → 0.0`.
+    pub fn fraction_left(&self) -> f32 {
+        let total = self.total.as_secs_f32().max(0.001);
+        (self.remaining().as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+
+    /// `MM:SS` (or `H:MM:SS`) label.
+    pub fn label(&self) -> String {
+        format_duration_clock(self.remaining())
+    }
+}
+
+/// `MM:SS` / `H:MM:SS` formatting for timers and caffeine.
+pub fn format_duration_clock(d: Duration) -> String {
+    let secs = d.as_secs() + u64::from(d.subsec_millis() > 0);
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Caffeine (idle inhibit) state: `until = None` means "until toggled off".
+#[derive(Debug, Clone, Copy)]
+pub struct CaffeineState {
+    pub since: Instant,
+    pub until: Option<Instant>,
+}
+
+impl CaffeineState {
+    /// Minute-resolution label (`∞`, `45 dk`, `2 sa`) so the pill only redraws every 30 s.
+    pub fn label(&self) -> String {
+        match self.until {
+            Some(t) => {
+                let mins = t
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .div_ceil(60);
+                if mins >= 120 {
+                    format!("{} sa", mins / 60)
+                } else {
+                    format!("{mins} dk")
+                }
+            }
+            None => "∞".into(),
+        }
+    }
+}
+
+/// Downscaled album cover + its dominant color.
+#[derive(Debug, Clone)]
+pub struct AlbumArt {
+    pub url: String,
+    pub image: crate::event::TrayIconRgba,
+    pub dominant: tiny_skia::Color,
+}
+
+/// Chameleon palette extracted from the wallpaper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChameleonColors {
+    pub accent: tiny_skia::Color,
+    pub surface: tiny_skia::Color,
+}
+
+/// Extra expressive modifiers for the crab eyes derived from live state
+/// (caffeine, power-menu worry, timer celebration, Spotlight focus).
+#[derive(Debug, Clone, Copy)]
+pub struct EyeMood {
+    pub stalk_extend: f32,
+    pub worried: f32,
+    pub happy: f32,
+    pub pupil_scale: f32,
+    pub splay_deg: f32,
+    pub tilt_deg: f32,
+    pub look_x_override: Option<f32>,
+    pub look_y_override: Option<f32>,
 }
 
 /// Horizontal dock position along the top screen edge (driven by right-click dodge or IPC).
@@ -226,6 +330,14 @@ pub struct NotchSprings {
     pub eye_sleepy: Spring,
     pub ram_level: Spring,
     pub cpu_level: Spring,
+    pub launcher_opacity: Spring,
+    pub traymenu_opacity: Spring,
+    pub claw_snap: Spring,
+    pub claw_y: Spring,
+    pub eye_happy: Spring,
+    pub eye_worried: Spring,
+    pub eye_alert: Spring,
+    pub theme_mix: Spring,
     pub eq_bars: [Spring; 5],
     pub external_brightness: Vec<(u8, Spring)>,
 }
@@ -258,6 +370,14 @@ impl NotchSprings {
             eye_sleepy: Spring::normalized(0.0, crit),
             ram_level: Spring::normalized(0.0, crit),
             cpu_level: Spring::normalized(0.0, crit),
+            launcher_opacity: Spring::normalized(0.0, crit),
+            traymenu_opacity: Spring::normalized(0.0, crit),
+            claw_snap: Spring::normalized(0.0, brisk),
+            claw_y: Spring::new(0.0, brisk),
+            eye_happy: Spring::normalized(0.0, crit),
+            eye_worried: Spring::normalized(0.0, crit),
+            eye_alert: Spring::normalized(0.0, crit),
+            theme_mix: Spring::normalized(1.0, SpringParams::new(60.0, 15.5)),
             eq_bars: [
                 Spring::normalized(0.0, brisk),
                 Spring::normalized(0.0, brisk),
@@ -295,6 +415,13 @@ impl NotchSprings {
         self.eye_sleepy.set_params(crit);
         self.ram_level.set_params(crit);
         self.cpu_level.set_params(crit);
+        self.launcher_opacity.set_params(crit);
+        self.traymenu_opacity.set_params(crit);
+        self.claw_snap.set_params(brisk);
+        self.claw_y.set_params(brisk);
+        self.eye_happy.set_params(crit);
+        self.eye_worried.set_params(crit);
+        self.eye_alert.set_params(crit);
         for bar in &mut self.eq_bars {
             bar.set_params(brisk);
         }
@@ -327,6 +454,14 @@ impl NotchSprings {
         moving |= self.eye_sleepy.advance(dt);
         moving |= self.ram_level.advance(dt);
         moving |= self.cpu_level.advance(dt);
+        moving |= self.launcher_opacity.advance(dt);
+        moving |= self.traymenu_opacity.advance(dt);
+        moving |= self.claw_snap.advance(dt);
+        moving |= self.claw_y.advance(dt);
+        moving |= self.eye_happy.advance(dt);
+        moving |= self.eye_worried.advance(dt);
+        moving |= self.eye_alert.advance(dt);
+        moving |= self.theme_mix.advance(dt);
         for bar in &mut self.eq_bars {
             moving |= bar.advance(dt);
         }
@@ -358,6 +493,14 @@ impl NotchSprings {
             || self.eye_sleepy.is_moving()
             || self.ram_level.is_moving()
             || self.cpu_level.is_moving()
+            || self.launcher_opacity.is_moving()
+            || self.traymenu_opacity.is_moving()
+            || self.claw_snap.is_moving()
+            || self.claw_y.is_moving()
+            || self.eye_happy.is_moving()
+            || self.eye_worried.is_moving()
+            || self.eye_alert.is_moving()
+            || self.theme_mix.is_moving()
             || self.eq_bars.iter().any(Spring::is_moving)
             || self.external_brightness.iter().any(|(_, s)| s.is_moving())
     }
@@ -391,6 +534,10 @@ pub struct NotchState {
     pub output_width: f32,
     pub dock_pos: BarHorizontalPos,
     pub last_dodge_side: BarHorizontalPos,
+    /// When the notch last left `Center` (drives `dodge_return_secs` auto-return).
+    pub dodged_since: Option<Instant>,
+    /// Monitor-local cursor position reported by the compositor (Hyprland), if known.
+    pub global_cursor: Option<(f32, f32)>,
     pub mode: NotchMode,
     pub hub_tab: HubTab,
     pub springs: NotchSprings,
@@ -401,6 +548,11 @@ pub struct NotchState {
     pub hovered_action: Option<HitAction>,
     pub drag_target: Option<DragTarget>,
     pub hit_regions: Vec<HitRegion>,
+    /// Logical rects of crab appendages painted outside the shell (hanging eyes, arms)
+    /// — merged into the damage and `wl_region` input masks every frame.
+    pub appendage_rects: Vec<RectF>,
+    /// The Slint Hub layer has running animations (keep frames coming).
+    pub hub_animating: bool,
 
     // Compositor & desktop state
     pub workspaces: Vec<WorkspaceInfo>,
@@ -459,6 +611,8 @@ pub struct NotchState {
     pub companion_question_idx: usize,
     pub blink_phase: Option<f32>,
     pub blink_remaining: u8,
+    /// Happy stalk-wiggle dance progress (`0..1`) after a celebration.
+    pub wiggle_phase: Option<f32>,
     pub rng_state: u64,
 
     // Last OSD displayed (retained during fade-out so content doesn't vanish abruptly)
@@ -467,6 +621,24 @@ pub struct NotchState {
 
     // Mini equalizer phase (fallback when real PCM monitor isn't active)
     pub equalizer_phase: f32,
+
+    // Spotlight launcher + clipboard ring
+    pub launcher: crate::launcher::LauncherState,
+    pub clipboard: crate::clipboard::ClipboardRing,
+    /// Open tray menu (DBusMenu), if any.
+    pub tray_menu: Option<crate::traymenu::TrayMenuState>,
+
+    // Quick tools
+    pub caffeine: Option<CaffeineState>,
+    pub timer: Option<TimerState>,
+    pub album_art: Option<AlbumArt>,
+    /// Media scrubber drag preview (`0..1`) while the seek handle is held.
+    pub seek_preview: Option<f32>,
+
+    // Chameleon theme transition (`from` → `to` over `springs.theme_mix`)
+    pub chameleon: Option<ChameleonColors>,
+    pub theme_from: Option<ThemeColors>,
+    pub theme_to: Option<ThemeColors>,
 }
 
 impl NotchState {
@@ -493,6 +665,8 @@ impl NotchState {
             output_width,
             dock_pos: BarHorizontalPos::Center,
             last_dodge_side: BarHorizontalPos::Right,
+            dodged_since: None,
+            global_cursor: None,
             mode: NotchMode::Idle,
             hub_tab: HubTab::Controls,
             springs,
@@ -501,6 +675,8 @@ impl NotchState {
             hovered_action: None,
             drag_target: None,
             hit_regions: Vec::with_capacity(64),
+            appendage_rects: Vec::with_capacity(6),
+            hub_animating: false,
             workspaces: Vec::new(),
             active_window: String::new(),
             focused_output: String::new(),
@@ -541,10 +717,21 @@ impl NotchState {
             companion_question_idx: 0,
             blink_phase: None,
             blink_remaining: 0,
+            wiggle_phase: None,
             rng_state: seed.max(1),
             last_osd: None,
             osd_shown_at: None,
             equalizer_phase: 0.0,
+            launcher: crate::launcher::LauncherState::new(),
+            tray_menu: None,
+            clipboard: crate::clipboard::ClipboardRing::new(),
+            caffeine: None,
+            timer: None,
+            album_art: None,
+            seek_preview: None,
+            chameleon: None,
+            theme_from: None,
+            theme_to: None,
         };
         state.refresh_clock();
         state.sync_spring_targets();
@@ -682,6 +869,9 @@ impl NotchState {
         self.dock_pos = pos;
         if matches!(pos, BarHorizontalPos::Left | BarHorizontalPos::Right) {
             self.last_dodge_side = pos;
+            self.dodged_since = Some(Instant::now());
+        } else {
+            self.dodged_since = None;
         }
         self.sync_spring_targets();
         let dx = self.springs.pos_x.target - prev_x;
@@ -696,6 +886,58 @@ impl NotchState {
             }
         }
         self.dock_pos
+    }
+
+    /// How long until a dodged notch should slide back to `Center`.
+    ///
+    /// - `None`: nothing pending (centered, or `dodge_return_secs = 0`).
+    /// - `Some(Duration::ZERO)`: return now.
+    /// - `Some(d)`: check again after `d` (countdown running, or paused because the user
+    ///   is interacting with the notch or the cursor sits where the notch would land).
+    pub fn dodge_return_check(&self, now: Instant) -> Option<Duration> {
+        let secs = self.config.geometry.dodge_return_secs;
+        if secs == 0 || matches!(self.dock_pos, BarHorizontalPos::Center) {
+            return None;
+        }
+        let since = self.dodged_since?;
+        let due = since + Duration::from_secs(u64::from(secs.min(3600)));
+        if now < due {
+            return Some(due - now);
+        }
+        let retry = Duration::from_secs(1);
+        if !matches!(self.mode, NotchMode::Idle)
+            || self.pointer_inside
+            || self.drag_target.is_some()
+        {
+            return Some(retry);
+        }
+        if let Some((cx, cy)) = self.global_cursor {
+            if self.in_center_return_zone(cx, cy) {
+                return Some(retry);
+            }
+        }
+        Some(Duration::ZERO)
+    }
+
+    /// Fraction of the auto-return countdown still left (`1.0` just dodged, `0.0` due),
+    /// or `None` when no return is pending. Drawn as a hairline under the dodged notch.
+    pub fn dodge_return_remaining(&self, now: Instant) -> Option<f32> {
+        let secs = self.config.geometry.dodge_return_secs;
+        if secs == 0 || matches!(self.dock_pos, BarHorizontalPos::Center) {
+            return None;
+        }
+        let since = self.dodged_since?;
+        let total = secs.min(3600) as f32;
+        let left = 1.0 - now.saturating_duration_since(since).as_secs_f32() / total;
+        Some(left.clamp(0.0, 1.0))
+    }
+
+    /// The screen area the compact notch occupies when centered (plus a small margin).
+    pub fn in_center_return_zone(&self, x: f32, y: f32) -> bool {
+        let g = &self.config.geometry;
+        let half = g.compact_width as f32 * 0.5 + self.springs.wing_radius.target.max(0.0) + 24.0;
+        let center = self.output_width * 0.5;
+        (x - center).abs() <= half && y <= g.compact_height as f32 + 48.0
     }
 
     /// Smart right-click dodge transition based on `config.geometry.dodge_mode` and pointer position.
@@ -762,9 +1004,12 @@ impl NotchState {
         let height = self.springs.height.current.clamp(22.0, max_h);
         let wing_radius = self.springs.wing_radius.current;
         let surface_x = self.surface_left_margin() as f32;
-        let min_local_cx = width * 0.5 + wing_radius + 2.0;
-        let max_local_cx =
-            (self.canvas_width as f32 - width * 0.5 - wing_radius - 2.0).max(min_local_cx);
+        // The Hub's arms and slider pills reach past the shell: keep them on the canvas.
+        let limb_room =
+            crate::config::HUB_LIMB_SPAN as f32 * 0.5 * self.springs.hub_opacity.unit_clamped();
+        let side = (wing_radius + 2.0).max(limb_room);
+        let min_local_cx = width * 0.5 + side;
+        let max_local_cx = (self.canvas_width as f32 - width * 0.5 - side).max(min_local_cx);
         let center_x = (self.springs.pos_x.current - surface_x).clamp(min_local_cx, max_local_cx);
 
         NotchGeometry {
@@ -773,87 +1018,20 @@ impl NotchState {
             height,
             corner_radius: self.springs.corner_radius.current,
             wing_radius,
+            scallop: 9.0 * self.springs.hub_opacity.unit_clamped(),
         }
     }
 
-    /// Compute the adaptive height required by `ExpandedHub` for the currently active tab.
-    pub fn compute_expanded_height(&self) -> f32 {
-        let max_allowed = (self.canvas_height as f32 - 18.0).max(196.0);
-        let h = match self.hub_tab {
-            HubTab::Controls => {
-                let mut h = 12.0; // top pad
-                h += 28.0; // header (workspaces + clock + DND)
-                h += 28.0; // segmented hub tab bar
+    /// Hub shell height (fixed; long pages scroll inside it).
+    pub fn hub_body_height(&self) -> f32 {
+        let room = (self.canvas_height as f32 - crate::config::HUB_LEG_SPAN as f32).max(200.0);
+        (self.config.geometry.hub_height() as f32).min(room)
+    }
 
-                if self.config.modules.media && self.media.active {
-                    h += 58.0;
-                }
-
-                let mut control_rows = 0usize;
-                if self.config.modules.audio && self.audio_available {
-                    control_rows += 1;
-                }
-                if self.config.brightness.enable_internal && self.internal_backlight.is_some() {
-                    control_rows += 1;
-                }
-                if self.config.brightness.enable_ddcutil {
-                    control_rows += self.external_displays.len().min(3);
-                }
-                if self.config.brightness.enable_kbd_backlight && self.kbd_backlight.is_some() {
-                    control_rows += 1;
-                }
-
-                if control_rows > 0 {
-                    h += 6.0 + (control_rows as f32) * 28.0;
-                }
-
-                // Quick audio devices strip (Mic mute + Output sink switcher) when audio available
-                if self.config.modules.audio && self.audio_available {
-                    h += 28.0;
-                }
-
-                // System telemetry + live network speed strip (CPU | RAM | NET)
-                if self.config.modules.telemetry || self.config.modules.network {
-                    h += 44.0;
-                }
-
-                // Native System Tray icons strip (shown whenever SNI tray apps are active)
-                if self.config.modules.tray && !self.tray_items.is_empty() {
-                    h += 32.0;
-                }
-
-                // Footer (Date + Active Window + Battery)
-                h += 28.0 + 10.0;
-                h
-            }
-            HubTab::Network => {
-                // Header (28) + Tabs (28) + Connection status card (54) + Toggles row (30)
-                // + Wi-Fi list (up to 5 rows * 25 = 125) + bottom pad
-                let rows = self.network.wifi_networks.len().clamp(1, 5) as f32;
-                12.0 + 28.0 + 28.0 + 58.0 + 32.0 + rows * 26.0 + 18.0
-            }
-            HubTab::Calendar => {
-                // Header (28) + Tabs (28) + Month/nav header (36) + calendar card
-                // (weekday row 20 + 6 rows * 22) + pad
-                12.0 + 28.0 + 28.0 + 36.0 + 8.0 + 20.0 + 6.0 * 22.0 + 8.0 + 14.0
-            }
-            HubTab::Alerts => {
-                // Header (28) + Tabs (28) + Action bar (28) + up to 4 cards (46 each) + pad
-                let rows = self
-                    .notification_history
-                    .len()
-                    .saturating_sub(self.notif_history_page * HISTORY_PAGE_SIZE)
-                    .clamp(1, HISTORY_PAGE_SIZE) as f32;
-                12.0 + 28.0 + 28.0 + 28.0 + rows * 46.0 + 14.0
-            }
-            HubTab::Settings => {
-                // Header (28) + Tabs (28) + Themes (42) + Swatches + Hue + Opacity (82)
-                // + Motion (28) + Monitor + Eyes (28) + Wallpaper picker (96) + pad
-                12.0 + 28.0 + 28.0 + 42.0 + 82.0 + 28.0 + 30.0 + 96.0 + 16.0
-            }
-        };
-
-        h.clamp(196.0, max_allowed)
+    /// Hub shell width.
+    pub fn hub_body_width(&self) -> f32 {
+        let room = (self.canvas_width as f32 - crate::config::HUB_LIMB_SPAN as f32).max(300.0);
+        (self.config.geometry.hub_width() as f32).min(room)
     }
 
     /// Compute dynamic compact width taking active contextual pills, cartoon eyes,
@@ -893,6 +1071,19 @@ impl NotchState {
         if self.config.modules.tray && !self.tray_items.is_empty() {
             let shown = self.tray_items.len().min(3) as f32;
             extra += shown * 19.0 + 4.0;
+        }
+        if let Some(ref t) = self.timer {
+            extra += 34.0 + (t.label().len() as f32) * 6.2;
+        }
+        if let Some(c) = self.caffeine {
+            extra += 30.0 + (c.label().chars().count() as f32) * 6.0;
+        }
+        if self.config.tools.now_playing_morph
+            && self.config.modules.media
+            && self.media.active
+            && self.media.playing
+        {
+            extra += 126.0 + if self.album_art.is_some() { 26.0 } else { 0.0 };
         }
         if self.config.companion.enabled {
             if let Some(ref q) = self.companion_question {
@@ -937,14 +1128,14 @@ impl NotchState {
                 )
             }
             NotchMode::ExpandedHub => (
-                g.expanded_width as f32,
-                self.compute_expanded_height(),
-                (a.corner_radius + 4.0).min(26.0),
+                self.hub_body_width(),
+                self.hub_body_height(),
+                (a.corner_radius + 10.0).min(34.0),
                 a.wing_radius,
             ),
             NotchMode::Notification => {
                 let extra_h = if self.config.companion.enabled {
-                    18.0
+                    20.0
                 } else {
                     0.0
                 };
@@ -956,16 +1147,31 @@ impl NotchState {
                 )
             }
             NotchMode::TransientOsd(_) => {
-                let extra_h = if self.config.companion.enabled {
-                    14.0
-                } else {
-                    0.0
-                };
-                let h = g.osd_height as f32 + extra_h;
+                // Crab eyes hang below the OSD pill, so it needs no extra header room.
+                let h = g.osd_height as f32;
                 (
                     g.osd_width as f32,
                     h,
                     a.corner_radius.min(h * 0.5),
+                    a.wing_radius,
+                )
+            }
+            NotchMode::Launcher => (
+                self.launcher_width(),
+                self.launcher_height(),
+                (a.corner_radius + 10.0).min(30.0),
+                a.wing_radius,
+            ),
+            NotchMode::TrayMenu => {
+                let (w, h) = self
+                    .tray_menu
+                    .as_ref()
+                    .map(|m| (m.content_width(), m.content_height()))
+                    .unwrap_or((crate::traymenu::MIN_WIDTH, 120.0));
+                (
+                    w.min(self.canvas_width as f32 - 44.0),
+                    h.min(self.canvas_height as f32 - 6.0),
+                    (a.corner_radius + 6.0).min(24.0),
                     a.wing_radius,
                 )
             }
@@ -1012,6 +1218,101 @@ impl NotchState {
             } else {
                 0.0
             });
+        self.springs
+            .launcher_opacity
+            .set_target(if matches!(self.mode, NotchMode::Launcher) {
+                1.0
+            } else {
+                0.0
+            });
+        self.springs
+            .traymenu_opacity
+            .set_target(if matches!(self.mode, NotchMode::TrayMenu) {
+                1.0
+            } else {
+                0.0
+            });
+    }
+
+    /// Theme colors with the Chameleon overrides applied on top of the config.
+    pub fn chameleon_theme(&self, ch: ChameleonColors) -> ThemeColors {
+        let mut t = ThemeColors::from_config(&self.config);
+        let keep_a = |c: tiny_skia::Color, a: f32| {
+            tiny_skia::Color::from_rgba(c.red(), c.green(), c.blue(), a).unwrap_or(c)
+        };
+        let lift = |c: tiny_skia::Color, d: f32| {
+            tiny_skia::Color::from_rgba(
+                (c.red() + d).min(1.0),
+                (c.green() + d).min(1.0),
+                (c.blue() + d).min(1.0),
+                c.alpha(),
+            )
+            .unwrap_or(c)
+        };
+        t.background = keep_a(ch.surface, t.background.alpha());
+        t.background_bottom = keep_a(lift(ch.surface, 0.025), t.background_bottom.alpha());
+        t.accent = ch.accent;
+        t.accent_secondary = tiny_skia::Color::from_rgba(
+            ch.accent.red() * 0.78,
+            ch.accent.green() * 0.78,
+            ch.accent.blue() * 0.78,
+            1.0,
+        )
+        .unwrap_or(ch.accent);
+        t.urgency_normal = ch.accent;
+        t
+    }
+
+    /// Smoothly blend the live theme toward the Chameleon palette.
+    pub fn apply_chameleon(&mut self, ch: ChameleonColors) {
+        self.chameleon = Some(ch);
+        let to = self.chameleon_theme(ch);
+        self.theme_from = Some(self.colors);
+        self.theme_to = Some(to);
+        self.springs.theme_mix.snap(0.0);
+        self.springs.theme_mix.set_target(1.0);
+    }
+
+    /// Smoothly return to the configured (monochrome) theme.
+    pub fn clear_chameleon(&mut self) {
+        let to = ThemeColors::from_config(&self.config);
+        self.theme_from = Some(self.colors);
+        self.theme_to = Some(to);
+        self.springs.theme_mix.snap(0.0);
+        self.springs.theme_mix.set_target(1.0);
+    }
+
+    /// Spotlight mouth width (logical px).
+    pub fn launcher_width(&self) -> f32 {
+        let max_w = (self.canvas_width as f32 - 44.0).max(300.0);
+        (self.config.geometry.launcher_width as f32).clamp(300.0, max_w)
+    }
+
+    /// Spotlight mouth height for the current results (logical px).
+    pub fn launcher_height(&self) -> f32 {
+        let max_h = (self.canvas_height as f32 - 14.0).max(200.0);
+        self.launcher.content_height().clamp(180.0, max_h)
+    }
+
+    /// Live expressive modifiers for the crab eyes.
+    pub fn eye_mood(&self) -> EyeMood {
+        let alert = self.springs.eye_alert.unit_clamped();
+        let worried = self.springs.eye_worried.unit_clamped();
+        let happy = self.springs.eye_happy.unit_clamped();
+        let wiggle = self
+            .wiggle_phase
+            .map(|p| (p * std::f32::consts::TAU * 3.0).sin() * 14.0 * (1.0 - p))
+            .unwrap_or(0.0);
+        EyeMood {
+            stalk_extend: 1.0 + 0.32 * alert,
+            worried,
+            happy,
+            pupil_scale: 1.0 - 0.38 * alert,
+            splay_deg: wiggle,
+            tilt_deg: 0.0,
+            look_x_override: None,
+            look_y_override: if alert > 0.5 { Some(0.0) } else { None },
+        }
     }
 
     /// Switch the active Expanded Hub tab with smooth height morphing.
@@ -1303,12 +1604,17 @@ impl NotchState {
 
     /// Sync RAM and CPU edge meter spring targets from the current `telemetry` snapshot.
     pub fn sync_telemetry_springs(&mut self) {
-        self.springs
-            .ram_level
-            .set_target((self.telemetry.ram_percent / 100.0).clamp(0.0, 1.0));
-        self.springs
-            .cpu_level
-            .set_target((self.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0));
+        let ram = (self.telemetry.ram_percent / 100.0).clamp(0.0, 1.0);
+        let cpu = (self.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0);
+        // The RAM/CPU arms only exist in the compact bar: while it is hidden (Hub open,
+        // Spotlight …) jump straight to the new level instead of animating unseen frames.
+        if self.springs.compact_opacity.current < 0.02 {
+            self.springs.ram_level.snap(ram);
+            self.springs.cpu_level.snap(cpu);
+        } else {
+            self.springs.ram_level.set_target(ram);
+            self.springs.cpu_level.set_target(cpu);
+        }
     }
 
     /// Update cartoon companion eye gaze target (`norm_x` in `-1..=1`, `norm_y` in `0..=1`).
@@ -1394,24 +1700,95 @@ impl NotchState {
     }
 
     fn pick_companion_question(&mut self) -> String {
-        let hour = Local::now().hour();
-        if self.telemetry.cpu_percent >= 72.0 {
-            return "CPU alev aldı, ne derliyoruz?".into();
+        let now = Local::now();
+        let hour = now.hour();
+        let weekday = now.weekday();
+        let roll = self.next_rand_u64();
+        let pick = |pool: &[&str], r: u64| -> String {
+            pool.get((r % pool.len().max(1) as u64) as usize)
+                .copied()
+                .unwrap_or("Sırada ne var?")
+                .to_string()
+        };
+
+        // Urgent system moods first (always win)
+        if self.telemetry.cpu_percent >= 85.0 {
+            return pick(
+                &[
+                    "CPU kaynıyor, kolum yanıyor!",
+                    "Fanı ben de duyuyorum",
+                    "Ne derliyoruz böyle?",
+                ],
+                roll,
+            );
         }
-        if self.telemetry.ram_percent >= 78.0 {
-            return "RAM doldu, sekme mi kapatsak?".into();
+        if self.telemetry.ram_percent >= 85.0 {
+            return pick(
+                &["RAM doldu, sekme kapatalım?", "Kıskacım ağırlaştı…"],
+                roll,
+            );
         }
         if self.show_low_battery_pill() {
-            return "Pil azaldı, şarja takalım mı?".into();
+            return pick(&["Pil azaldı, şarja takalım?", "Enerjim bitiyor…"], roll);
         }
-        if (0..=4).contains(&hour) && self.next_rand_u64().is_multiple_of(3) {
-            return "Gece mesaisi mi, biraz uyusak mı?".into();
+
+        // Contextual moods (each with a chance so the crab doesn't repeat itself)
+        let mut candidates: Vec<String> = Vec::new();
+        if self.caffeine.is_some() {
+            candidates.push(pick(
+                &["Kahve iyi geldi, uyumam!", "Gözlerim fal taşı gibi"],
+                roll,
+            ));
         }
-        if (self.media.playing || self.audio_spectrum_active)
-            && self.next_rand_u64().is_multiple_of(3)
-        {
-            return "Bu parça iyiymiş, keyifler nasıl?".into();
+        if let Some(ref t) = self.timer {
+            candidates.push(match t.kind {
+                TimerKind::Focus => pick(&["Odaklan, ben bekçiyim", "Sessiz, çalışıyoruz"], roll),
+                TimerKind::Break => {
+                    pick(&["Molada ekrana bakma!", "Biraz esne, ben beklerim"], roll)
+                }
+                TimerKind::Countdown => format!("{} kaldı", t.label()),
+            });
         }
+        if self.media.playing || self.audio_spectrum_active {
+            candidates.push(pick(
+                &[
+                    "Bu parça iyiymiş!",
+                    "Kıskaçlarım ritim tutuyor",
+                    "Biraz daha açalım mı?",
+                ],
+                roll,
+            ));
+        }
+        if self.battery.present && self.battery.charging && self.battery.percent < 90 {
+            candidates.push("Şarj oluyoruz, oh be".into());
+        }
+        let unread = self.unread_notification_count();
+        if unread >= 3 {
+            candidates.push(format!("{unread} bildirim bekliyor"));
+        }
+        if self.clipboard.len() >= 20 {
+            candidates.push(format!("Panoda {} şey birikti", self.clipboard.len()));
+        }
+        match hour {
+            0..=4 => candidates.push(pick(&["Gece mesaisi mi?", "Ay doğdu, uyusak mı?"], roll)),
+            6..=9 => candidates.push(pick(&["Günaydın! Kahve?", "Bugün ne inşa ediyoruz?"], roll)),
+            12..=13 => candidates.push("Öğle arası mı?".into()),
+            18..=21 => candidates.push(pick(&["Akşam oldu, mola?", "Günün nasıl geçti?"], roll)),
+            _ => {}
+        }
+        match weekday {
+            chrono::Weekday::Fri if hour >= 16 => candidates.push("Cuma! Hafta sonu yakın".into()),
+            chrono::Weekday::Mon if hour < 12 => candidates.push("Pazartesi… dayan".into()),
+            chrono::Weekday::Sat | chrono::Weekday::Sun => {
+                candidates.push("Hafta sonu da mı çalışıyoruz?".into())
+            }
+            _ => {}
+        }
+        if !candidates.is_empty() && !roll.is_multiple_of(3) {
+            let i = (self.next_rand_u64() % candidates.len() as u64) as usize;
+            return candidates.swap_remove(i);
+        }
+
         const POOL: &[&str] = &[
             "Bugün ne inşa ediyoruz?",
             "Bir mola zamanı mı?",
@@ -1420,9 +1797,16 @@ impl NotchState {
             "Yeni bir fikir mi var?",
             "Sırada ne var?",
             "Bir şeye göz mü atayım?",
+            "Yan yan yürüyelim mi?",
+            "Kumda biraz dinlensek?",
+            "Super+Space, ağzım açık",
+            "Kıskaçlarım hazır!",
+            "Beni dürtmek serbest",
         ];
         let idx = self.companion_question_idx % POOL.len();
-        self.companion_question_idx = self.companion_question_idx.wrapping_add(1);
+        self.companion_question_idx = self
+            .companion_question_idx
+            .wrapping_add(1 + (roll % 3) as usize);
         POOL[idx].to_string()
     }
 
@@ -1479,6 +1863,14 @@ impl NotchState {
     /// Advance springs and any active visual animations. Returns `true` if another frame is needed.
     pub fn tick_animations(&mut self, dt: f32) -> bool {
         let mut active = self.springs.advance(dt);
+        if let (Some(from), Some(to)) = (self.theme_from, self.theme_to) {
+            let t = self.springs.theme_mix.unit_clamped();
+            self.colors = from.lerp(&to, t);
+            if !self.springs.theme_mix.is_moving() {
+                self.colors = to;
+                self.theme_from = None;
+            }
+        }
         if let Some(p) = self.blink_phase {
             let next = p + dt / 0.165;
             if next >= 1.0 {
@@ -1494,6 +1886,15 @@ impl NotchState {
                 self.blink_phase = Some(next);
                 active = true;
             }
+        }
+        if let Some(p) = self.wiggle_phase {
+            let next = p + dt / 1.1;
+            if next >= 1.0 {
+                self.wiggle_phase = None;
+            } else {
+                self.wiggle_phase = Some(next);
+            }
+            active = true;
         }
         if self.equalizer_is_animating() {
             self.equalizer_phase = (self.equalizer_phase + dt * 5.2) % std::f32::consts::TAU;
@@ -1513,6 +1914,7 @@ impl NotchState {
     pub fn needs_animation_frame(&self) -> bool {
         self.springs.is_moving()
             || self.blink_phase.is_some()
+            || self.wiggle_phase.is_some()
             || self.equalizer_is_animating()
             || (matches!(self.mode, NotchMode::Notification)
                 && self.notification_duration.is_some()
@@ -1604,6 +2006,43 @@ mod tests {
     }
 
     #[test]
+    fn dodge_auto_return_waits_for_delay_and_free_center() {
+        let mut cfg = Config::default();
+        cfg.geometry.dodge_return_secs = 5;
+        let mut st = NotchState::new(cfg);
+        st.set_output_width(1920, true);
+        assert_eq!(st.dodge_return_check(Instant::now()), None);
+
+        st.apply_dodge_action(DodgeAction::Left);
+        let t0 = st.dodged_since.expect("dodge timestamp");
+        let early = st
+            .dodge_return_check(t0 + Duration::from_secs(2))
+            .expect("pending");
+        assert_eq!(early, Duration::from_secs(3));
+        let later = t0 + Duration::from_secs(6);
+        assert_eq!(st.dodge_return_check(later), Some(Duration::ZERO));
+
+        // Cursor parked where the notch would land: wait.
+        st.global_cursor = Some((960.0, 10.0));
+        assert_eq!(st.dodge_return_check(later), Some(Duration::from_secs(1)));
+        st.global_cursor = Some((200.0, 600.0));
+        assert_eq!(st.dodge_return_check(later), Some(Duration::ZERO));
+
+        // Hovering the dodged notch itself: wait.
+        st.pointer_inside = true;
+        assert_eq!(st.dodge_return_check(later), Some(Duration::from_secs(1)));
+        st.pointer_inside = false;
+
+        // Disabled, or already centered: nothing pending.
+        st.config.geometry.dodge_return_secs = 0;
+        assert_eq!(st.dodge_return_check(later), None);
+        st.config.geometry.dodge_return_secs = 5;
+        st.apply_dodge_action(DodgeAction::Center);
+        assert_eq!(st.dodge_return_check(later), None);
+        assert!(st.dodged_since.is_none());
+    }
+
+    #[test]
     fn dodge_cycle_mode_cycles_center_right_left_center() {
         let mut cfg = Config::default();
         cfg.geometry.dodge_mode = DodgeMode::Cycle;
@@ -1632,11 +2071,7 @@ mod tests {
         let geom_r = st.current_geometry();
         let rects_r = geom_r.input_rects();
 
-        // Top-center of 1920p screen (x = 960) MUST be completely outside the surface + input rects!
-        assert!(
-            margin_r > 1200,
-            "Right-dodged surface margin {margin_r} should vacate screen center"
-        );
+        // Top-center of 1920p screen (x = 960) MUST be outside every input rect.
         let screen_body_left = margin_r + rects_r[0].x;
         let screen_body_right = screen_body_left + rects_r[0].width;
         assert!(screen_body_left > 1400, "Center area must be click-through");
@@ -1655,6 +2090,13 @@ mod tests {
             hub_screen_right <= 1920.0 - 18.0,
             "ExpandedHub right edge {hub_screen_right} overflowed screen!"
         );
+        // ... and so must the right arm + brightness pill hanging off the shell.
+        let limb_right = margin_hub as f32 + geom_hub.right() + 66.0;
+        assert!(
+            limb_right <= 1920.0,
+            "Hub limbs {limb_right} run off the right edge"
+        );
+        assert!(geom_hub.right() + 66.0 <= st.canvas_width as f32);
 
         // Dodge to Left and check ExpandedHub never clips left edge
         st.apply_dodge_action(DodgeAction::Left);
@@ -1666,6 +2108,10 @@ mod tests {
         assert!(
             hub_screen_left >= 18.0,
             "ExpandedHub left edge {hub_screen_left} clipped off left edge!"
+        );
+        assert!(
+            geom_l.left() - 66.0 >= 0.0,
+            "left arm + pill must stay on the canvas"
         );
         // Center x=960 is completely outside left-docked surface (canvas_width < 600)
         assert!((margin_l as u32 + st.canvas_width) < 960);

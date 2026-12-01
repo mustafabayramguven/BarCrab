@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use crate::ipc::protocol::{
-    BrightnessTarget, ControlRequest, DndAction, DodgeAction, KbdBacklightAction, ValueChange,
-    VolumeAction,
+    BrightnessTarget, ClipboardAction, ControlRequest, DndAction, DodgeAction, KbdBacklightAction,
+    SwitchAction, TimerAction, ValueChange, VolumeAction,
 };
 use crate::lock::{parse_lock_flags, LockCliOptions};
 
@@ -43,11 +43,25 @@ CONTROL COMMANDS (`barcrab ctl`):
   open-notifications
   clear-notifications
   open-settings
-  set-output           <MONITOR | auto>
+  set-output           <MONITOR | auto | follow | all>
   poke
   dnd                  <toggle | on | off>
+  launcher             [apps | clipboard | commands | power] [--toggle] [--query TEXT]
+  caffeine             [toggle | on | off | <minutes>m | <hours>h]
+  timer                <pomodoro | break | <N>m | <N>s | stop | toggle>
+  power                <lock | suspend | logout | reboot | shutdown>   (opens the 2-step menu)
+  clipboard            <show | list | clear>
+  chameleon            <toggle | on | off>
+  wallpaper            <PATH | next | prev | random | mode fill|fit|center|tile |
+                        transition grow|fade|wipe|none | slideshow MIN | engine builtin|external>
   reload
   status
+
+KEYBINDING EXAMPLES (Hyprland):
+  bind = SUPER, SPACE, exec, barcrab ctl launcher --toggle
+  bind = SUPER, V,     exec, barcrab ctl launcher clipboard
+  bind = SUPER, ESCAPE, exec, barcrab ctl launcher power
+  bind = SUPER, C,     exec, barcrab ctl launcher --query =
 "#;
 
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, String>
@@ -126,12 +140,140 @@ fn parse_ctl(args: &[&str]) -> Result<ControlRequest, String> {
         }
         "poke" => Ok(ControlRequest::PokeCompanion),
         "dnd" => parse_dnd(rest),
+        "launcher" | "spotlight" | "launch" => {
+            let toggle = rest.iter().any(|a| *a == "--toggle" || *a == "toggle");
+            let mut query = None;
+            let mut positional = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--query" | "-q" => {
+                        query = rest.get(i + 1).map(|q| q.to_string());
+                        i += 2;
+                        continue;
+                    }
+                    a if a.starts_with("--") || a == "toggle" => {}
+                    a => positional.push(a),
+                }
+                i += 1;
+            }
+            let tab = positional.first().map(|s| s.to_string());
+            if let Some(ref t) = tab {
+                if crate::launcher::LauncherTab::from_str_loose(t).is_none() {
+                    return Err(format!(
+                        "Unknown launcher tab `{t}`. Expected apps, clipboard, commands or power."
+                    ));
+                }
+            }
+            Ok(ControlRequest::Launcher { tab, toggle, query })
+        }
+        "caffeine" | "kafein" => {
+            let action = match rest.first().copied() {
+                None | Some("toggle") => SwitchAction::Toggle,
+                Some("on") => SwitchAction::On,
+                Some("off") => SwitchAction::Off,
+                Some(d) => SwitchAction::For(
+                    parse_duration_secs(d)
+                        .map(|s| s.div_ceil(60).max(1))
+                        .ok_or_else(|| format!("Invalid caffeine duration `{d}` (e.g. 90m, 2h)"))?,
+                ),
+            };
+            Ok(ControlRequest::Caffeine { action })
+        }
+        "timer" | "pomodoro" => {
+            let action = match rest.first().copied() {
+                None if cmd == "pomodoro" => TimerAction::Pomodoro,
+                None | Some("toggle") => TimerAction::Toggle,
+                Some("pomodoro") | Some("focus") => TimerAction::Pomodoro,
+                Some("break") | Some("mola") => TimerAction::Break,
+                Some("stop") | Some("cancel") => TimerAction::Stop,
+                Some(d) => TimerAction::Countdown(
+                    parse_duration_secs(d)
+                        .ok_or_else(|| format!("Invalid timer duration `{d}` (e.g. 25m, 90s, 1h)"))?,
+                ),
+            };
+            Ok(ControlRequest::Timer { action })
+        }
+        "power" => {
+            let action = rest.first().copied().unwrap_or("menu").to_string();
+            if action != "menu" && crate::launcher::PowerAction::from_str_loose(&action).is_none() {
+                return Err(format!(
+                    "Unknown power action `{action}`. Expected lock, suspend, logout, reboot, shutdown."
+                ));
+            }
+            Ok(ControlRequest::Power { action })
+        }
+        "clipboard" | "clip" | "pano" => {
+            let action = match rest.first().copied() {
+                None | Some("show") => ClipboardAction::Show,
+                Some("list") => ClipboardAction::List,
+                Some("clear") => ClipboardAction::Clear,
+                Some(other) => return Err(format!("Unknown clipboard action `{other}`")),
+            };
+            Ok(ControlRequest::Clipboard { action })
+        }
+        "chameleon" | "bukalemun" => {
+            let action = match rest.first().copied() {
+                None | Some("toggle") => SwitchAction::Toggle,
+                Some("on") => SwitchAction::On,
+                Some("off") => SwitchAction::Off,
+                Some(other) => return Err(format!("Unknown chameleon action `{other}`")),
+            };
+            Ok(ControlRequest::Chameleon { action })
+        }
+        "wallpaper" | "wall" | "duvar" => {
+            let (action, value) = match rest {
+                [] => return Err("wallpaper needs a path or an action (next, prev, random…)".into()),
+                [a @ ("next" | "prev" | "random")] => ((*a).to_string(), None),
+                [a @ ("mode" | "transition" | "slideshow" | "engine"), v] => {
+                    ((*a).to_string(), Some((*v).to_string()))
+                }
+                [a @ ("mode" | "transition" | "slideshow" | "engine")] => {
+                    return Err(format!("wallpaper {a} needs a value"))
+                }
+                ["set", path] => ("set".to_string(), Some(absolute_path(path))),
+                [path] => ("set".to_string(), Some(absolute_path(path))),
+                _ => return Err("Usage: barcrab ctl wallpaper <PATH | next | prev | random | mode M | transition T | slideshow MIN | engine E>".into()),
+            };
+            Ok(ControlRequest::Wallpaper { action, value })
+        }
         "reload" => Ok(ControlRequest::Reload),
         "status" => Ok(ControlRequest::Status),
         other => Err(format!(
-            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, dodge, toggle-hub, open-network, open-calendar, open-notifications, clear-notifications, open-settings, set-output, poke, dnd, reload, status."
+            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, dodge, toggle-hub, open-network, open-calendar, open-notifications, clear-notifications, open-settings, set-output, poke, dnd, launcher, caffeine, timer, power, clipboard, chameleon, wallpaper, reload, status."
         )),
     }
+}
+
+/// Parse `25m`, `90s`, `1h`, `1h30m`, `45` (minutes) into seconds.
+pub fn parse_duration_secs(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(mins) = s.parse::<u32>() {
+        return (mins > 0 && mins <= 24 * 60).then(|| mins * 60);
+    }
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: u64 = num.parse().ok()?;
+        num.clear();
+        total += match c {
+            'h' => n * 3600,
+            'm' => n * 60,
+            's' => n,
+            _ => return None,
+        };
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    (total > 0 && total <= 24 * 3600).then_some(total as u32)
 }
 
 fn parse_dodge(args: &[&str]) -> Result<ControlRequest, String> {
@@ -277,6 +419,17 @@ fn parse_dnd(args: &[&str]) -> Result<ControlRequest, String> {
         _ => return Err("Expected dnd action: `toggle`, `on`, or `off`".into()),
     };
     Ok(ControlRequest::Dnd { action })
+}
+
+/// Resolve a user-given path against the caller's working directory (the daemon has its own).
+fn absolute_path(raw: &str) -> String {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() || raw.starts_with('~') {
+        return raw.to_string();
+    }
+    std::env::current_dir()
+        .map(|d| d.join(p).to_string_lossy().to_string())
+        .unwrap_or_else(|_| raw.to_string())
 }
 
 #[cfg(test)]

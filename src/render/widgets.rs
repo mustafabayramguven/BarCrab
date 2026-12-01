@@ -584,148 +584,6 @@ pub fn draw_icon_battery(
     );
 }
 
-/// Media playback icons: previous, play/pause, next.
-pub fn draw_icon_media_prev(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let s = size * 0.45;
-    fill_rounded_rect(
-        pixmap,
-        cx - s,
-        cy - s * 0.85,
-        2.0,
-        s * 1.7,
-        1.0,
-        color,
-        scale,
-        clip,
-    );
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - s + 2.5, cy);
-    pb.line_to(cx + s, cy - s * 0.85);
-    pb.line_to(cx + s, cy + s * 0.85);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(color);
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::from_scale(scale, scale),
-            clip,
-        );
-    }
-}
-
-pub fn draw_icon_media_next(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let s = size * 0.45;
-    fill_rounded_rect(
-        pixmap,
-        cx + s - 2.0,
-        cy - s * 0.85,
-        2.0,
-        s * 1.7,
-        1.0,
-        color,
-        scale,
-        clip,
-    );
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx + s - 2.5, cy);
-    pb.line_to(cx - s, cy - s * 0.85);
-    pb.line_to(cx - s, cy + s * 0.85);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(color);
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::from_scale(scale, scale),
-            clip,
-        );
-    }
-}
-
-pub fn draw_icon_media_play_pause(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    playing: bool,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let s = size * 0.46;
-    if playing {
-        fill_rounded_rect(
-            pixmap,
-            cx - s * 0.72,
-            cy - s * 0.85,
-            s * 0.5,
-            s * 1.7,
-            1.2,
-            color,
-            scale,
-            clip,
-        );
-        fill_rounded_rect(
-            pixmap,
-            cx + s * 0.22,
-            cy - s * 0.85,
-            s * 0.5,
-            s * 1.7,
-            1.2,
-            color,
-            scale,
-            clip,
-        );
-    } else {
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx - s * 0.55, cy - s * 0.9);
-        pb.line_to(cx + s * 0.9, cy);
-        pb.line_to(cx - s * 0.55, cy + s * 0.9);
-        pb.close();
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            paint.set_color(color);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::from_scale(scale, scale),
-                clip,
-            );
-        }
-    }
-}
-
 /// Wi-Fi signal icon (3 arcs + dot, dimmed by signal %, or slashed when disabled/disconnected).
 pub fn draw_icon_wifi(
     pixmap: &mut PixmapMut<'_>,
@@ -800,96 +658,6 @@ pub fn draw_icon_wifi(
             };
             pixmap.stroke_path(&path, &paint, &stroke, tx, clip);
         }
-    }
-}
-
-/// Minimal Ethernet icon.
-pub fn draw_icon_ethernet(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let w = size * 0.86;
-    let h = size * 0.68;
-    stroke_rounded_rect(
-        pixmap,
-        cx - w * 0.5,
-        cy - h * 0.5,
-        w,
-        h,
-        2.0,
-        1.3,
-        color,
-        scale,
-        clip,
-    );
-    let mut pb = PathBuilder::new();
-    for dx in [-2.2_f32, 0.0, 2.2] {
-        pb.move_to(cx + dx, cy - h * 0.5 + 1.5);
-        pb.line_to(cx + dx, cy - h * 0.5 + 4.0);
-    }
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(color);
-        let stroke = Stroke {
-            width: 1.1,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(
-            &path,
-            &paint,
-            &stroke,
-            Transform::from_scale(scale, scale),
-            clip,
-        );
-    }
-}
-
-/// Crisp Bluetooth icon.
-pub fn draw_icon_bluetooth(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let s = size * 0.45;
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - s * 0.55, cy - s * 0.45);
-    pb.line_to(cx + s * 0.55, cy + s * 0.45);
-    pb.line_to(cx, cy + s * 0.92);
-    pb.line_to(cx, cy - s * 0.92);
-    pb.line_to(cx + s * 0.55, cy - s * 0.45);
-    pb.line_to(cx - s * 0.55, cy + s * 0.45);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(color);
-        let stroke = Stroke {
-            width: 1.35,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(
-            &path,
-            &paint,
-            &stroke,
-            Transform::from_scale(scale, scale),
-            clip,
-        );
     }
 }
 
@@ -1008,45 +776,6 @@ pub fn draw_icon_lock(
     }
 }
 
-/// Minimal framed mountain wallpaper icon.
-pub fn draw_icon_wallpaper(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let w = size * 0.95;
-    let h = size * 0.72;
-    let x = cx - w * 0.5;
-    let y = cy - h * 0.5;
-    stroke_rounded_rect(pixmap, x, y, w, h, 2.0, 1.3, color, scale, clip);
-    fill_circle(pixmap, x + w * 0.72, y + h * 0.32, 1.3, color, scale, clip);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + 1.5, y + h - 1.5);
-    pb.line_to(x + w * 0.36, y + h * 0.42);
-    pb.line_to(x + w * 0.62, y + h * 0.72);
-    pb.line_to(x + w * 0.78, y + h * 0.56);
-    pb.line_to(x + w - 1.5, y + h - 1.5);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        paint.set_color(with_alpha(color, 0.72));
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::from_scale(scale, scale),
-            clip,
-        );
-    }
-}
-
 /// Refined muted-saturation spectrum slider for picking a classy accent tint live.
 pub fn draw_hue_bar(
     pixmap: &mut PixmapMut<'_>,
@@ -1121,102 +850,6 @@ pub fn lighten(c: Color, amount: f32) -> Color {
     Color::from_rgba(r, g, b, c.alpha()).unwrap_or(c)
 }
 
-fn stroke_polyline(
-    pixmap: &mut PixmapMut<'_>,
-    segments: &[&[(f32, f32)]],
-    width: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    if color.alpha() <= 0.002 {
-        return;
-    }
-    let mut pb = PathBuilder::new();
-    for seg in segments {
-        let Some((&(x0, y0), rest)) = seg.split_first() else {
-            continue;
-        };
-        pb.move_to(x0, y0);
-        for &(x, y) in rest {
-            pb.line_to(x, y);
-        }
-    }
-    let Some(path) = pb.finish() else {
-        return;
-    };
-    let mut paint = Paint {
-        anti_alias: true,
-        ..Paint::default()
-    };
-    paint.set_color(color);
-    let stroke = Stroke {
-        width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(
-        &path,
-        &paint,
-        &stroke,
-        Transform::from_scale(scale, scale),
-        clip,
-    );
-}
-
-/// Crisp vector chevron (`left = true` → `‹`, otherwise `›`) centered at `(cx, cy)`.
-pub fn draw_icon_chevron(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    left: bool,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let h = size * 0.5;
-    let w = size * 0.28;
-    let (tip_x, tail_x) = if left {
-        (cx - w, cx + w)
-    } else {
-        (cx + w, cx - w)
-    };
-    stroke_polyline(
-        pixmap,
-        &[&[(tail_x, cy - h), (tip_x, cy), (tail_x, cy + h)]],
-        1.6,
-        color,
-        scale,
-        clip,
-    );
-}
-
-/// Crisp vector close cross (`×`) centered at `(cx, cy)`.
-pub fn draw_icon_close(
-    pixmap: &mut PixmapMut<'_>,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color: Color,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let r = size * 0.5;
-    stroke_polyline(
-        pixmap,
-        &[
-            &[(cx - r, cy - r), (cx + r, cy + r)],
-            &[(cx + r, cy - r), (cx - r, cy + r)],
-        ],
-        1.4,
-        color,
-        scale,
-        clip,
-    );
-}
-
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     Color::from_rgba(
@@ -1246,72 +879,6 @@ pub fn meter_load_color(load_percent: f32, base_accent: Color) -> Color {
     }
 }
 
-/// Draw a sleek vertical rounded capsule telemetry bar (used at far left for RAM and far right for CPU).
-pub fn draw_edge_meter_bar(
-    pixmap: &mut PixmapMut<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    level: f32,
-    percent: f32,
-    base_accent: Color,
-    hovered: bool,
-    alpha: f32,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    if alpha <= 0.01 || w <= 0.5 || h <= 1.0 {
-        return;
-    }
-    let radius = w * 0.5;
-    let track_alpha = if hovered { 0.22 } else { 0.13 };
-    let border_alpha = if hovered { 0.26 } else { 0.10 };
-    fill_rounded_rect(
-        pixmap,
-        x,
-        y,
-        w,
-        h,
-        radius,
-        with_alpha(Color::WHITE, track_alpha * alpha),
-        scale,
-        clip,
-    );
-    stroke_rounded_rect(
-        pixmap,
-        x + 0.3,
-        y + 0.3,
-        w - 0.6,
-        h - 0.6,
-        radius,
-        0.65,
-        with_alpha(Color::WHITE, border_alpha * alpha),
-        scale,
-        clip,
-    );
-
-    let lvl = level.clamp(0.0, 1.0);
-    if lvl > 0.004 {
-        let fill_h = (h * lvl).max(w).min(h);
-        let fill_y = y + h - fill_h;
-        let col = meter_load_color(percent, base_accent);
-        fill_rounded_rect(
-            pixmap,
-            x,
-            fill_y,
-            w,
-            fill_h,
-            radius,
-            with_alpha(col, if hovered { 1.0 } else { 0.94 } * alpha),
-            scale,
-            clip,
-        );
-    }
-}
-
-pub use crate::eyes::draw_cat_eyes;
-
 /// Draw a compact premultiplied RGBA system tray icon scaled cleanly into `(x, y, size, size)`.
 pub fn draw_tray_icon_rgba(
     pixmap: &mut PixmapMut<'_>,
@@ -1338,4 +905,48 @@ pub fn draw_tray_icon_rgba(
         ..PixmapPaint::default()
     };
     pixmap.draw_pixmap(0, 0, src, &paint, transform, clip);
+}
+
+/// Draw premultiplied RGBA pixels into a rounded rectangle (album covers, app icons).
+pub fn draw_rgba_rounded(
+    pixmap: &mut PixmapMut<'_>,
+    icon: &TrayIconRgba,
+    x: f32,
+    y: f32,
+    size: f32,
+    radius: f32,
+    opacity: f32,
+    scale: f32,
+    clip: Option<&Mask>,
+) {
+    if opacity <= 0.01 || icon.width == 0 || icon.height == 0 || size <= 0.5 {
+        return;
+    }
+    let Some(src) = PixmapRef::from_bytes(&icon.pixels, icon.width, icon.height) else {
+        return;
+    };
+    let Some(path) = build_rounded_rect(x, y, size, size, radius) else {
+        return;
+    };
+    let sx = size / icon.width as f32;
+    let sy = size / icon.height as f32;
+    let pattern = tiny_skia::Pattern::new(
+        src,
+        tiny_skia::SpreadMode::Pad,
+        FilterQuality::Bilinear,
+        opacity.clamp(0.0, 1.0),
+        Transform::from_scale(sx, sy).post_translate(x, y),
+    );
+    let paint = Paint {
+        shader: pattern,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::from_scale(scale, scale),
+        clip,
+    );
 }

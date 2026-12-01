@@ -45,3 +45,19 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Show dynamic links of the release binary
+        run: ldd target/release/barcrab
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: barcrab-${{ github.sha }}-x86_64-linux
+          path: |
+            target/release/barcrab
+            target/release/barcrab-lock
+            contrib/config.toml
+            contrib/lock.toml
+            contrib/barcrab.service
+          if-no-files-found: error
+          retention-days: 14

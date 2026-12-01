@@ -1,5 +1,6 @@
-//! Lockscreen state machine, Concept B shadow-cat eye choreography, and secure
-//! zeroizing password buffer for `barcrab-lock`.
+//! Lockscreen state machine, Concept D crab-eye choreography (the eyes wander around
+//! the lock stage, hide while you type and peek back), and the secure zeroizing
+//! password buffer for `barcrab-lock`.
 
 use std::fmt;
 use std::sync::atomic::{compiler_fence, Ordering};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::eyes::{CatEyePose, CatEyeStyle};
+use crate::eyes::{EyePose, EyeStyle};
 use crate::lock::config::{LockColors, LockConfig};
 use crate::physics::{Spring, SpringParams};
 
@@ -168,6 +169,10 @@ pub struct LockSprings {
     pub ui_opacity: Spring,
     pub error_flash: Spring,
     pub input_focus: Spring,
+    /// Horizontal wander offset of the crab eyes (`-1..1` of the wander span).
+    pub wander_x: Spring,
+    /// Vertical wander offset (`-1..1` of a small span).
+    pub wander_y: Spring,
 }
 
 impl LockSprings {
@@ -186,6 +191,8 @@ impl LockSprings {
             ui_opacity: Spring::normalized(0.0, SpringParams::new(180.0, 26.0)),
             error_flash: Spring::normalized(0.0, SpringParams::new(260.0, 24.0)),
             input_focus: Spring::normalized(0.0, SpringParams::new(240.0, 24.0)),
+            wander_x: Spring::new(0.0, SpringParams::new(26.0, 9.5)),
+            wander_y: Spring::new(0.0, SpringParams::new(30.0, 10.0)),
         };
         s.eye_scale.set_target(target_eye_scale);
         s.eye_y_frac.set_target(0.285);
@@ -208,6 +215,8 @@ impl LockSprings {
         active |= self.ui_opacity.advance(dt);
         active |= self.error_flash.advance(dt);
         active |= self.input_focus.advance(dt);
+        active |= self.wander_x.advance(dt);
+        active |= self.wander_y.advance(dt);
         active
     }
 
@@ -225,6 +234,8 @@ impl LockSprings {
             || self.ui_opacity.is_moving()
             || self.error_flash.is_moving()
             || self.input_focus.is_moving()
+            || self.wander_x.is_moving()
+            || self.wander_y.is_moving()
     }
 }
 
@@ -263,6 +274,10 @@ pub struct LockState {
     pub caught_startle_timer: f32,
     /// Set to `true` once the `UnlockSuccess` glide animation finishes and compositor should unlock.
     pub ready_to_unlock: bool,
+    /// Seconds until the idle crab picks a new spot to wander to.
+    pub next_wander_in: f32,
+    /// Dive progress (`0..1`) while the eyes retract, scuttle to a new spot and pop back up.
+    pub dive_phase: Option<f32>,
 
     rng_state: u64,
 }
@@ -311,6 +326,8 @@ impl LockState {
             shake_timer: 0.0,
             caught_startle_timer: 0.0,
             ready_to_unlock: false,
+            next_wander_in: 4.5,
+            dive_phase: None,
             rng_state: seed.max(1),
         };
         state.refresh_clock();
@@ -723,6 +740,39 @@ impl LockState {
             }
         }
 
+        // Idle wandering: every few seconds the crab scuttles to a new spot on the lock
+        // stage (far trips = retract, slide, pop back up); any other phase recalls it home.
+        if matches!(self.phase, LockEyePhase::Idle) {
+            self.next_wander_in -= dt;
+            if self.next_wander_in <= 0.0 {
+                let r1 = (self.next_rand() % 1000) as f32 / 1000.0;
+                let r2 = (self.next_rand() % 1000) as f32 / 1000.0;
+                let r3 = (self.next_rand() % 1000) as f32 / 1000.0;
+                let target_x = (r1 * 2.0 - 1.0) * 0.95;
+                let target_y = (r2 * 2.0 - 1.0) * 0.8;
+                if (target_x - self.springs.wander_x.current).abs() > 0.7 {
+                    self.dive_phase = Some(0.0);
+                }
+                self.springs.wander_x.set_target(target_x);
+                self.springs.wander_y.set_target(target_y);
+                // Lead the trip with a glance in the travel direction
+                let dir = (target_x - self.springs.wander_x.current).signum();
+                self.springs.look_x.set_target(dir * 0.55);
+                self.next_wander_in = 4.0 + r3 * 5.0;
+            } else if !self.springs.wander_x.is_moving() && self.dive_phase.is_none() {
+                // Settled: look back at the user (with gentle cursor follow)
+                self.springs.look_x.set_target(self.pointer_norm.0 * 0.28);
+            }
+        } else {
+            self.springs.wander_x.set_target(0.0);
+            self.springs.wander_y.set_target(0.0);
+            self.next_wander_in = 5.0;
+        }
+        if let Some(p) = self.dive_phase {
+            let next = p + dt / 1.1;
+            self.dive_phase = if next >= 1.0 { None } else { Some(next) };
+        }
+
         // Organic irregular blinking (paused during happy crescent or suspicious squint)
         if !matches!(
             self.phase,
@@ -755,6 +805,7 @@ impl LockState {
             || self.blink_phase.is_some()
             || self.shake_timer > 0.0
             || self.caught_startle_timer > 0.0
+            || self.dive_phase.is_some()
             || matches!(
                 self.phase,
                 LockEyePhase::LockIn
@@ -785,8 +836,8 @@ impl LockState {
         }
     }
 
-    /// Construct the live `CatEyePose` fed into the shared `crate::eyes::draw_cat_eyes_posed` engine.
-    pub fn to_eye_pose(&self) -> CatEyePose {
+    /// Construct the live `EyePose` fed into the shared `crate::eyes::draw_crab_eyes` engine.
+    pub fn to_eye_pose(&self) -> EyePose {
         // Gentle organic idle breathing (subtle ±1.4% scale wave over ~4.2s)
         let breath = 1.0 + (self.elapsed_secs * 1.48).sin() * 0.014;
 
@@ -804,10 +855,23 @@ impl LockState {
             0.0
         };
 
-        CatEyePose {
+        // While diving between spots the eyes retract fully into the "sand".
+        let dive = self
+            .dive_phase
+            .map(|p| (p * std::f32::consts::PI).sin().powf(0.6))
+            .unwrap_or(0.0);
+
+        // Typing: crabs hide! Stalks shrink while pretending not to look.
+        let shy = if matches!(self.phase, LockEyePhase::TypingLookAway { .. }) {
+            0.78
+        } else {
+            1.0
+        };
+
+        EyePose {
             look_x: (self.springs.look_x.current + sneaky_drift_x).clamp(-1.0, 1.0),
             look_y: self.springs.look_y.current.clamp(-1.0, 1.0),
-            blink: self.current_blink(),
+            blink: self.current_blink().max(dive),
             sleepy: self.springs.sleepy.current.clamp(0.0, 1.0),
             curious: self.springs.curious.current.clamp(0.0, 1.0),
             suspicious: self.springs.suspicious.current.clamp(0.0, 1.0),
@@ -815,14 +879,28 @@ impl LockState {
             head_tilt_deg: self.springs.head_tilt.current,
             pupil_scale: (self.springs.pupil_scale.current * auth_pupil_mod).clamp(0.65, 1.3),
             breath_scale: breath,
+            flip: 1.0,
+            stalk_extend: shy,
+            worried: 0.0,
+            splay_deg: 0.0,
         }
     }
 
-    pub fn eye_style(&self) -> CatEyeStyle {
-        CatEyeStyle {
-            eye_color: self.colors.eye_color,
+    pub fn eye_style(&self) -> EyeStyle {
+        let e = self.colors.eye_color;
+        EyeStyle {
+            eye_color: e,
             pupil_color: self.colors.pupil_color,
             glint_color: tiny_skia::Color::WHITE,
+            stalk_color: tiny_skia::Color::from_rgba(
+                e.red() * 0.84,
+                e.green() * 0.84,
+                e.blue() * 0.86,
+                e.alpha(),
+            )
+            .unwrap_or(e),
+            socket_fill: None,
+            socket_rim: tiny_skia::Color::from_rgba8(255, 255, 255, 26),
         }
     }
 

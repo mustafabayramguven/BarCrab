@@ -1,38 +1,40 @@
 //! Pure-CPU frame composer using `tiny-skia` + `cosmic-text` with damage tracking,
 //! unified minimalist monochrome styling, and direct RGBA -> `wl_shm` ARGB8888 blitting.
 
+pub mod crab;
+pub mod launcher;
 pub mod notch;
 pub mod text;
+pub mod traymenu;
 pub mod widgets;
 
-use chrono::{Datelike, Local, NaiveDate};
-use tiny_skia::{Color, Mask, Pixmap, PixmapMut};
+use tiny_skia::{Color, Mask, Pixmap, PixmapPaint};
 
-use crate::config::{parse_hex_color, with_alpha, AnimationPreset, ACCENT_SWATCHES, THEME_PRESETS};
+use crate::config::with_alpha;
 use crate::event::NotificationUrgency;
+use crate::eyes::{draw_crab_eyes, EyePose, EyeStyle};
+use crate::render::crab::{draw_crab_arm, CrabArm};
 use crate::render::notch::{paint_notch_shell, IntRect, NotchGeometry};
 use crate::render::text::{TextRenderer, TextStyle};
 use crate::render::widgets::{
-    draw_cat_eyes, draw_discrete_blocks, draw_edge_meter_bar, draw_equalizer, draw_hue_bar,
-    draw_icon_battery, draw_icon_bluetooth, draw_icon_chevron, draw_icon_close, draw_icon_ethernet,
-    draw_icon_kbd_light, draw_icon_lock, draw_icon_media_next, draw_icon_media_play_pause,
-    draw_icon_media_prev, draw_icon_mic, draw_icon_monitor, draw_icon_moon, draw_icon_speaker,
-    draw_icon_sun, draw_icon_wallpaper, draw_icon_wifi, draw_slider, draw_tray_icon_rgba,
-    fill_circle, fill_rounded_rect, stroke_rounded_rect,
+    draw_discrete_blocks, draw_equalizer, draw_icon_battery, draw_icon_kbd_light, draw_icon_mic,
+    draw_icon_monitor, draw_icon_moon, draw_icon_speaker, draw_icon_sun, draw_icon_wifi,
+    draw_rgba_rounded, draw_slider, draw_tray_icon_rgba, fill_circle, fill_rounded_rect,
+    meter_load_color,
 };
-use crate::state::{
-    DragTarget, HitAction, HitRegion, HubTab, NotchMode, NotchState, NotificationHistoryEntry,
-    OsdKind, RectF, HISTORY_PAGE_SIZE,
-};
-use crate::telemetry::format_net_speed;
+use crate::state::{HitAction, HitRegion, NotchMode, NotchState, OsdKind, RectF};
 
-/// Anchor coordinates for the persistent Concept B white shadow-cat eyes within a given mode.
+/// Anchor of the persistent Concept D crab eyes within a given mode.
+///
+/// `socket_y` is the shell edge the eye sockets sit on; `flip` is `0.0` when the
+/// eyes hang below it (compact / OSD) and `1.0` when they stand above it (tall headers).
 #[derive(Debug, Clone, Copy)]
 struct EyeAnchor {
     cx: f32,
-    cy: f32,
+    socket_y: f32,
     eye_scale: f32,
     curious_floor: f32,
+    flip: f32,
 }
 
 /// Owns the persistent `tiny-skia` offscreen canvas, text shaper, and damage rect history.
@@ -40,6 +42,12 @@ pub struct Renderer {
     pixmap: Pixmap,
     text: TextRenderer,
     last_painted_rect: Option<IntRect>,
+    /// Lazily decoded freedesktop app icons for Spotlight rows.
+    pub app_icons: launcher::AppIconCache,
+    /// Slint Hub layer (`None` if Slint could not be initialised in this thread).
+    pub hub: Option<crate::ui::HubHost>,
+    /// Extra Hub data supplied by the app (wallpaper thumbnails, version).
+    pub hub_inputs: crate::ui::HubInputs,
 }
 
 impl Renderer {
@@ -49,6 +57,12 @@ impl Renderer {
             pixmap,
             text: TextRenderer::new(),
             last_painted_rect: None,
+            app_icons: launcher::AppIconCache::default(),
+            hub: crate::ui::HubHost::new(),
+            hub_inputs: crate::ui::HubInputs {
+                thumbs: Vec::new(),
+                version: env!("CARGO_PKG_VERSION"),
+            },
         }
     }
 
@@ -109,16 +123,11 @@ impl Renderer {
         } else {
             None
         };
+        state.appendage_rects.clear();
         let hub_eye_anchor = if hub_alpha > 0.015 {
-            self.render_expanded_hub(
-                state,
-                &geom,
-                hub_alpha,
-                scale_f,
-                clip_mask.as_ref(),
-                matches!(state.mode, NotchMode::ExpandedHub),
-            )
+            self.render_hub(state, &geom, hub_alpha, scale_f, clip_mask.as_ref())
         } else {
+            state.hub_animating = false;
             None
         };
         let notif_eye_anchor = if notif_alpha > 0.015 {
@@ -138,80 +147,173 @@ impl Renderer {
         } else {
             None
         };
+        let launcher_alpha = state.springs.launcher_opacity.unit_clamped();
+        let launcher_eye_anchor = if launcher_alpha > 0.015 {
+            self.render_launcher(
+                state,
+                &geom,
+                launcher_alpha,
+                scale_f,
+                clip_mask.as_ref(),
+                matches!(state.mode, NotchMode::Launcher),
+            )
+        } else {
+            None
+        };
 
-        // Persistent Concept B white shadow-cat eyes interpolated smoothly across ALL modes
-        // (Idle, ExpandedHub, Notification, TransientOsd) so they never vanish or ghost-double.
+        let traymenu_alpha = state.springs.traymenu_opacity.unit_clamped();
+        let traymenu_eye_anchor = if traymenu_alpha > 0.015 {
+            self.render_tray_menu(
+                state,
+                &geom,
+                traymenu_alpha,
+                scale_f,
+                clip_mask.as_ref(),
+                matches!(state.mode, NotchMode::TrayMenu),
+            )
+        } else {
+            None
+        };
+
+        // Far-left RAM / far-right CPU crab arms hanging from the shell's lower corners
+        // (compact mode only; they fold away with the compact layer's opacity).
+        if compact_alpha > 0.015 && state.config.modules.telemetry && geom.width >= 150.0 {
+            self.render_crab_arms(state, &geom, compact_alpha, scale_f);
+        }
+
+        // Dodge auto-return countdown: a faint hairline along the notch's bottom lip
+        // that shrinks toward the center while the notch waits to slide home.
+        if compact_alpha > 0.015 {
+            if let Some(left) = state.dodge_return_remaining(std::time::Instant::now()) {
+                let span = (geom.width - geom.corner_radius * 2.0 - 8.0).max(0.0) * left;
+                if span > 1.0 {
+                    let mut pm = self.pixmap.as_mut();
+                    fill_rounded_rect(
+                        &mut pm,
+                        geom.center_x - span * 0.5,
+                        geom.height - 3.5,
+                        span,
+                        1.5,
+                        0.75,
+                        with_alpha(state.colors.text_secondary, 0.55 * compact_alpha),
+                        scale_f,
+                        clip_mask.as_ref(),
+                    );
+                }
+            }
+        }
+
+        // Persistent Concept D crab eyes interpolated smoothly across ALL modes
+        // (Idle, ExpandedHub, Notification, TransientOsd, Launcher) so they never vanish.
         if state.config.companion.enabled {
             let mut sum_w = 0.0_f32;
             let mut sum_x = 0.0_f32;
             let mut sum_y = 0.0_f32;
             let mut sum_s = 0.0_f32;
             let mut sum_curious = 0.0_f32;
+            let mut sum_flip = 0.0_f32;
 
             for (w, anchor) in [
                 (compact_alpha, compact_eye_anchor),
                 (hub_alpha, hub_eye_anchor),
                 (notif_alpha, notif_eye_anchor),
                 (osd_alpha, osd_eye_anchor),
+                (launcher_alpha, launcher_eye_anchor),
+                (traymenu_alpha, traymenu_eye_anchor),
             ] {
                 if w > 0.005 {
                     if let Some(a) = anchor {
                         sum_w += w;
                         sum_x += a.cx * w;
-                        sum_y += a.cy * w;
+                        sum_y += a.socket_y * w;
                         sum_s += a.eye_scale * w;
                         sum_curious += a.curious_floor * w;
+                        sum_flip += a.flip * w;
                     }
                 }
             }
 
             if sum_w > 0.005 {
                 let eyes_cx = sum_x / sum_w;
-                let eyes_cy = sum_y / sum_w;
+                let socket_y = sum_y / sum_w;
                 let eye_scale = sum_s / sum_w;
                 let curious_floor = sum_curious / sum_w;
+                let flip = (sum_flip / sum_w).clamp(0.0, 1.0);
                 let eye_alpha = sum_w.clamp(0.0, 1.0);
                 let look_x = state.effective_eye_look_x();
-                // Subtly glance downward toward an incoming notification message
-                let look_y = state.springs.eye_look_y.current * (1.0 - notif_alpha * 0.45)
-                    + 0.78 * (notif_alpha * 0.45);
-                let blink = state.blink_amount();
-                let sleepy = state.springs.eye_sleepy.unit_clamped();
-                let curious = state.springs.eye_curious.unit_clamped().max(curious_floor);
+                // Hanging eyes look slightly down at the desktop; standing eyes glance
+                // down toward an incoming notification message.
+                let raw_look_y = state.springs.eye_look_y.current * 2.0 - 0.6;
+                let look_y = (raw_look_y * (1.0 - notif_alpha * 0.45) + 0.85 * notif_alpha * 0.45)
+                    .clamp(-1.0, 1.0);
+                let mood = state.eye_mood();
+                let pose = EyePose {
+                    look_x: mood.look_x_override.unwrap_or(look_x),
+                    look_y: mood.look_y_override.unwrap_or(look_y),
+                    blink: state.blink_amount(),
+                    sleepy: state.springs.eye_sleepy.unit_clamped(),
+                    curious: state.springs.eye_curious.unit_clamped().max(curious_floor),
+                    suspicious: 0.0,
+                    happy: mood.happy,
+                    head_tilt_deg: -6.0 * state.springs.eye_curious.unit_clamped() + mood.tilt_deg,
+                    pupil_scale: mood.pupil_scale,
+                    breath_scale: 1.0,
+                    flip,
+                    stalk_extend: mood.stalk_extend,
+                    worried: mood.worried,
+                    splay_deg: mood.splay_deg,
+                };
+                let style = EyeStyle {
+                    socket_fill: Some(state.colors.background_bottom),
+                    socket_rim: state.colors.border,
+                    ..EyeStyle::default()
+                };
 
                 let mut pm = self.pixmap.as_mut();
-                draw_cat_eyes(
+                let bounds = draw_crab_eyes(
                     &mut pm,
                     eyes_cx,
-                    eyes_cy,
+                    socket_y,
                     eye_scale,
-                    look_x,
-                    look_y,
-                    blink,
-                    sleepy,
-                    curious,
+                    &pose,
+                    &style,
                     eye_alpha,
                     scale_f,
                     clip_mask.as_ref(),
                 );
 
-                if matches!(state.mode, NotchMode::Idle | NotchMode::ExpandedHub) {
-                    let hit_w = 40.0 * eye_scale;
-                    let hit_h = 26.0 * eye_scale;
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(
-                            eyes_cx - hit_w * 0.5,
-                            (eyes_cy - hit_h * 0.5).max(0.0),
-                            hit_w,
-                            hit_h,
-                        ),
-                        action: HitAction::PokeCompanion,
-                    });
+                if let Some(b) = bounds {
+                    let rect = RectF::new(b.x0, b.y0.max(0.0), b.width(), b.height());
+                    state.appendage_rects.push(rect);
+                    if matches!(state.mode, NotchMode::Idle | NotchMode::ExpandedHub) {
+                        state.hit_regions.push(HitRegion {
+                            rect,
+                            action: HitAction::PokeCompanion,
+                        });
+                    }
                 }
             }
         }
 
+        // Appendages (hanging eyes & arms) extend below the shell: include them in damage.
+        let mut current_rect = current_rect;
+        for r in &state.appendage_rects {
+            let ir = IntRect::new(
+                r.x.floor() as i32 - 2,
+                r.y.floor() as i32 - 2,
+                r.w.ceil() as i32 + 4,
+                r.h.ceil() as i32 + 4,
+            )
+            .scale(scale)
+            .clamp(bw, bh);
+            current_rect = current_rect.union(ir);
+        }
+
         let full_rect = IntRect::new(0, 0, bw, bh);
+        // The Hub layer (arms, legs, pills) spans the whole canvas.
+        if hub_alpha > 0.005 {
+            current_rect = full_rect;
+        }
         let damage_rect = if resized {
             full_rect
         } else {
@@ -273,72 +375,10 @@ impl Renderer {
         let slide_y = (1.0 - alpha) * -4.0;
         let cy = geom.height * 0.5 + slide_y;
 
-        // 0. Far-left RAM & far-right CPU vertical usage bars hugging the notch edges
+        // 0. RAM / CPU now live in the hanging crab arms (see `render_crab_arms`); keep a
+        //    slightly wider inner padding so content never crowds the shoulder joints.
         let pad_x = if state.config.modules.telemetry && geom.width >= 150.0 {
-            let bar_w = 4.5_f32;
-            let bar_h = (geom.height - 14.0).clamp(12.0, 20.0);
-            let bar_y = cy - bar_h * 0.5;
-            let ram_x = geom.left() + 10.5;
-            let cpu_x = geom.right() - 10.5 - bar_w;
-
-            let ram_lvl = if state.springs.ram_level.current > 0.001
-                || state.springs.ram_level.target > 0.001
-            {
-                state.springs.ram_level.unit_clamped()
-            } else {
-                (state.telemetry.ram_percent / 100.0).clamp(0.0, 1.0)
-            };
-            let cpu_lvl = if state.springs.cpu_level.current > 0.001
-                || state.springs.cpu_level.target > 0.001
-            {
-                state.springs.cpu_level.unit_clamped()
-            } else {
-                (state.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0)
-            };
-
-            let ram_hov = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu: false });
-            let cpu_hov = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu: true });
-
-            draw_edge_meter_bar(
-                &mut pm,
-                ram_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                ram_lvl,
-                state.telemetry.ram_percent,
-                state.colors.accent,
-                ram_hov,
-                alpha,
-                scale,
-                clip,
-            );
-            draw_edge_meter_bar(
-                &mut pm,
-                cpu_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                cpu_lvl,
-                state.telemetry.cpu_percent,
-                state.colors.accent,
-                cpu_hov,
-                alpha,
-                scale,
-                clip,
-            );
-
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(ram_x - 3.5, 0.0, bar_w + 7.0, geom.height),
-                    action: HitAction::TelemetryBar { is_cpu: false },
-                });
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(cpu_x - 3.5, 0.0, bar_w + 7.0, geom.height),
-                    action: HitAction::TelemetryBar { is_cpu: true },
-                });
-            }
-            23.0
+            18.0
         } else {
             14.0
         };
@@ -395,6 +435,115 @@ impl Renderer {
             }
         }
 
+        // 1b. Live Pomodoro / countdown pill (ring + MM:SS)
+        if let Some(ref timer) = state.timer {
+            let label = timer.label();
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.5,
+                with_alpha(state.colors.text_primary, alpha),
+            );
+            let tw = self.text.measure_width(&label, &st);
+            let pill_w = tw + 30.0;
+            let px = cursor_x + 2.0;
+            fill_rounded_rect(
+                &mut pm,
+                px,
+                cy - 9.0,
+                pill_w,
+                18.0,
+                9.0,
+                with_alpha(Color::WHITE, 0.09 * alpha),
+                scale,
+                clip,
+            );
+            let ring_c = (px + 11.0, cy);
+            let frac = timer.fraction_left();
+            crate::render::crab::draw_ring(
+                &mut pm,
+                ring_c,
+                5.0,
+                frac,
+                with_alpha(Color::WHITE, 0.18 * alpha),
+                with_alpha(
+                    if timer.kind == crate::state::TimerKind::Break {
+                        state.colors.accent_secondary
+                    } else {
+                        state.colors.accent
+                    },
+                    alpha,
+                ),
+                scale,
+                clip,
+            );
+            self.text.draw_text_centered_y(
+                &mut pm,
+                &label,
+                px + 21.0,
+                cy - 9.0,
+                18.0,
+                scale,
+                &st,
+                clip,
+            );
+            cursor_x = px + pill_w + 6.0;
+        }
+
+        // 1c. Now playing: tiny cover + title while music plays (compact morph)
+        if state.config.tools.now_playing_morph
+            && state.config.modules.media
+            && state.media.active
+            && state.media.playing
+        {
+            let max_text = 118.0;
+            let mut tx = cursor_x + 4.0;
+            if let Some(ref art) = state.album_art {
+                draw_rgba_rounded(
+                    &mut pm,
+                    &art.image,
+                    tx,
+                    cy - 10.0,
+                    20.0,
+                    5.5,
+                    alpha,
+                    scale,
+                    clip,
+                );
+                tx += 26.0;
+            }
+            let title = if state.media.title.is_empty() {
+                state.media.player_name.clone()
+            } else {
+                state.media.title.clone()
+            };
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.0,
+                with_alpha(state.colors.text_primary, alpha),
+            )
+            .with_max_width(max_text);
+            self.text
+                .draw_text(&mut pm, &title, tx, cy - 13.0, scale, &st, clip);
+            if !state.media.artist.is_empty() {
+                let st2 = TextStyle::regular(
+                    &state.config.appearance.font_family,
+                    8.5,
+                    with_alpha(state.colors.text_secondary, alpha),
+                )
+                .with_max_width(max_text);
+                self.text.draw_text(
+                    &mut pm,
+                    &state.media.artist,
+                    tx,
+                    cy + 0.5,
+                    scale,
+                    &st2,
+                    clip,
+                );
+            }
+            cursor_x = tx + max_text + 4.0;
+        }
+
         // 2. Right side: Clock + contextual status pills (strictly when relevant)
         let mut right_x = right;
 
@@ -417,6 +566,51 @@ impl Renderer {
                 clip,
             );
             right_x = clock_x - 10.0;
+        }
+
+        // Caffeine pill (cup + remaining time / ∞)
+        if let Some(caf) = state.caffeine {
+            let label = caf.label();
+            let st = TextStyle::semibold(
+                &state.config.appearance.font_family,
+                10.0,
+                with_alpha(state.colors.text_primary, alpha),
+            );
+            let tw = self.text.measure_width(&label, &st);
+            let pill_w = tw + 28.0;
+            right_x -= pill_w;
+            fill_rounded_rect(
+                &mut pm,
+                right_x,
+                cy - 9.0,
+                pill_w,
+                18.0,
+                9.0,
+                with_alpha(Color::WHITE, 0.09 * alpha),
+                scale,
+                clip,
+            );
+            crate::render::launcher::draw_glyph(
+                &mut pm,
+                crate::launcher::Glyph::Cup,
+                right_x + 10.5,
+                cy,
+                12.0,
+                with_alpha(state.colors.accent, alpha),
+                scale,
+                clip,
+            );
+            self.text.draw_text_centered_y(
+                &mut pm,
+                &label,
+                right_x + 19.0,
+                cy - 9.0,
+                18.0,
+                scale,
+                &st,
+                clip,
+            );
+            right_x -= 6.0;
         }
 
         // Unread notification history badge (subtle monochrome dot + count)
@@ -664,2647 +858,210 @@ impl Renderer {
             right_x -= 4.0;
         }
 
-        // Center stage: reserve eye anchor for persistent Concept B shadow-cat eyes + optional question pill
+        // Center stage: the crab eyes hang below the shell's center; the gap above them
+        // hosts the optional companion speech pill.
         if state.config.companion.enabled {
             let gap_left = cursor_x + 4.0;
             let gap_right = right_x - 2.0;
             let gap_w = gap_right - gap_left;
-            if gap_w >= 34.0 {
-                if let Some(ref question) = state.companion_question {
-                    if gap_w >= 96.0 {
-                        let eyes_cx = gap_left + 19.5;
-                        let pill_x = eyes_cx + 24.5;
-                        let pill_w = (gap_right - pill_x - 2.0).max(40.0);
-                        let pill_h = 19.0;
-                        let pill_y = cy - pill_h * 0.5;
-                        let q_hov = state.hovered_action == Some(HitAction::DismissQuestion);
-                        fill_rounded_rect(
-                            &mut pm,
-                            pill_x,
-                            pill_y,
-                            pill_w,
-                            pill_h,
-                            pill_h * 0.5,
-                            with_alpha(
-                                Color::WHITE,
-                                if q_hov { 0.14 * alpha } else { 0.08 * alpha },
-                            ),
-                            scale,
-                            clip,
-                        );
-                        let q_max = (pill_w - 16.0).max(24.0);
-                        let q_style = TextStyle::regular(
-                            &state.config.appearance.font_family,
-                            10.5,
-                            with_alpha(state.colors.text_primary, 0.94 * alpha),
-                        )
-                        .with_max_width(q_max);
-                        let qw = self.text.measure_width(question, &q_style).min(q_max);
-                        self.text.draw_text_centered_y(
-                            &mut pm,
-                            question,
-                            pill_x + (pill_w - qw) * 0.5,
-                            pill_y,
-                            pill_h,
-                            scale,
-                            &q_style,
-                            clip,
-                        );
-                        if interactive {
-                            state.hit_regions.push(HitRegion {
-                                rect: RectF::new(pill_x, 0.0, pill_w, geom.height),
-                                action: HitAction::DismissQuestion,
-                            });
-                        }
-                        return Some(EyeAnchor {
-                            cx: eyes_cx,
-                            cy,
-                            eye_scale: 0.94,
-                            curious_floor: 0.78,
+            let mut curious_floor = 0.0;
+            if let Some(ref question) = state.companion_question {
+                if gap_w >= 72.0 {
+                    let pill_h = 19.0;
+                    let pill_y = cy - pill_h * 0.5;
+                    let q_max = (gap_w - 16.0).max(24.0);
+                    let q_style = TextStyle::regular(
+                        &state.config.appearance.font_family,
+                        10.5,
+                        with_alpha(state.colors.text_primary, 0.94 * alpha),
+                    )
+                    .with_max_width(q_max);
+                    let qw = self.text.measure_width(question, &q_style).min(q_max);
+                    let pill_w = (qw + 18.0).min(gap_w);
+                    let half = pill_w * 0.5;
+                    let lo = gap_left + half;
+                    let hi = (gap_right - half).max(lo);
+                    let pill_cx = geom.center_x.clamp(lo, hi);
+                    let pill_x = pill_cx - half;
+                    let q_hov = state.hovered_action == Some(HitAction::DismissQuestion);
+                    fill_rounded_rect(
+                        &mut pm,
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        pill_h * 0.5,
+                        with_alpha(
+                            Color::WHITE,
+                            if q_hov { 0.14 * alpha } else { 0.08 * alpha },
+                        ),
+                        scale,
+                        clip,
+                    );
+                    self.text.draw_text_centered_y(
+                        &mut pm,
+                        question,
+                        pill_x + (pill_w - qw) * 0.5,
+                        pill_y,
+                        pill_h,
+                        scale,
+                        &q_style,
+                        clip,
+                    );
+                    if interactive {
+                        state.hit_regions.push(HitRegion {
+                            rect: RectF::new(pill_x, 0.0, pill_w, geom.height),
+                            action: HitAction::DismissQuestion,
                         });
                     }
+                    curious_floor = 0.78;
                 }
-
-                let half_eye = (gap_w * 0.5).min(19.0);
-                let lo = gap_left + half_eye;
-                let hi = (gap_right - half_eye).max(lo);
-                let eyes_cx = ((gap_left + gap_right) * 0.5).clamp(lo, hi);
-                let eye_scale = (gap_w / 38.0).clamp(0.84, 1.0);
-                return Some(EyeAnchor {
-                    cx: eyes_cx,
-                    cy,
-                    eye_scale,
-                    curious_floor: 0.0,
-                });
             }
+            return Some(EyeAnchor {
+                cx: geom.center_x,
+                socket_y: geom.height - 0.5,
+                eye_scale: 1.12,
+                curious_floor,
+                flip: 0.0,
+            });
         }
         None
     }
 
-    /// Render the Expanded Hub shell (Header + Segmented Tabs + active tab body).
-    fn render_expanded_hub(
+    /// Draw the far-left RAM and far-right CPU crab arms hanging from the shell's corners.
+    fn render_crab_arms(
         &mut self,
         state: &mut NotchState,
         geom: &NotchGeometry,
         alpha: f32,
         scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
-    ) -> Option<EyeAnchor> {
-        let slide_y = (1.0 - alpha) * -10.0;
-        let pad_x = 18.0;
-        let inner_x = geom.left() + pad_x;
-        let inner_w = (geom.width - pad_x * 2.0).max(80.0);
-        let mut y = 11.0 + slide_y;
-
-        let font = state.config.appearance.font_family.clone();
-        let base_size = state.config.appearance.font_size;
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-
-        // --- 1. Header Row: Workspaces (left) | DND + Clock (right) ---
-        let header_h = 22.0;
-        let header_cy = y + header_h * 0.5;
-        let mut wx = inner_x;
-        let mut hub_eye_anchor = None;
-
-        {
-            let mut pm = self.pixmap.as_mut();
-            if state.config.modules.workspaces && !state.workspaces.is_empty() {
-                for ws in state.workspaces.iter().take(8) {
-                    let is_hov = state.hovered_action == Some(HitAction::Workspace(ws.id));
-                    let pill_w = if ws.active { 24.0 } else { 19.0 };
-                    let bg = if ws.active {
-                        with_alpha(accent, alpha)
-                    } else if is_hov {
-                        with_alpha(Color::WHITE, 0.16 * alpha)
-                    } else if ws.occupied {
-                        elevated
-                    } else {
-                        with_alpha(Color::WHITE, 0.05 * alpha)
-                    };
-                    fill_rounded_rect(&mut pm, wx, y + 1.0, pill_w, 20.0, 10.0, bg, scale, clip);
-
-                    let text_col = if ws.active {
-                        with_alpha(Color::from_rgba8(11, 13, 18, 255), alpha)
-                    } else {
-                        with_alpha(
-                            state.colors.text_primary,
-                            if ws.occupied {
-                                0.88 * alpha
-                            } else {
-                                0.45 * alpha
-                            },
-                        )
-                    };
-                    let label_style = TextStyle::semibold(&font, 11.0, text_col);
-                    let lw = self.text.measure_width(&ws.label, &label_style);
-                    self.text.draw_text_centered_y(
-                        &mut pm,
-                        &ws.label,
-                        wx + (pill_w - lw) * 0.5,
-                        y + 1.0,
-                        20.0,
-                        scale,
-                        &label_style,
-                        clip,
-                    );
-                    if interactive {
-                        state.hit_regions.push(HitRegion {
-                            rect: RectF::new(wx, y, pill_w, header_h),
-                            action: HitAction::Workspace(ws.id),
-                        });
-                    }
-                    wx += pill_w + 5.0;
-                }
-            } else {
-                let title_style = TextStyle::semibold(&font, 12.0, secondary);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    "BarCrab",
-                    wx,
-                    y,
-                    header_h,
-                    scale,
-                    &title_style,
-                    clip,
-                );
-                wx += 56.0;
-            }
-
-            // Clock + DND pill
-            let clock_style = TextStyle::semibold(&font, base_size + 0.5, primary);
-            let clock_w = self.text.measure_width(&state.clock_text, &clock_style);
-            let clock_x = inner_x + inner_w - clock_w;
-            self.text.draw_text_centered_y(
-                &mut pm,
-                &state.clock_text,
-                clock_x,
-                y,
-                header_h,
-                scale,
-                &clock_style,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(clock_x - 4.0, y, clock_w + 8.0, header_h),
-                    action: HitAction::SelectTab(HubTab::Calendar),
-                });
-            }
-
-            let dnd_w = 24.0;
-            let dnd_x = clock_x - dnd_w - 8.0;
-            let dnd_hov = state.hovered_action == Some(HitAction::ToggleDnd);
-            let dnd_bg = if state.dnd {
-                with_alpha(accent, 0.22 * alpha)
-            } else if dnd_hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(
-                &mut pm,
-                dnd_x,
-                y + 1.0,
-                dnd_w,
-                20.0,
-                10.0,
-                dnd_bg,
-                scale,
-                clip,
-            );
-            draw_icon_moon(
-                &mut pm,
-                dnd_x + dnd_w * 0.5,
-                header_cy,
-                10.5,
-                if state.dnd {
-                    with_alpha(accent, alpha)
-                } else {
-                    secondary
-                },
-                scale,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(dnd_x, y, dnd_w, header_h),
-                    action: HitAction::ToggleDnd,
-                });
-            }
-
-            // Keep Concept B shadow-cat eyes anchored right in the obsidian gap of the Hub header
-            let gap_l = wx + 8.0;
-            let gap_r = dnd_x - 8.0;
-            let hub_gap = gap_r - gap_l;
-            if state.config.companion.enabled && hub_gap >= 34.0 {
-                let half_eye = (hub_gap * 0.5).min(18.0);
-                let lo = gap_l + half_eye;
-                let hi = (gap_r - half_eye).max(lo);
-                let eyes_cx = geom.center_x.clamp(lo, hi);
-                let eye_scale = (hub_gap / 38.0).clamp(0.84, 0.96);
-                hub_eye_anchor = Some(EyeAnchor {
-                    cx: eyes_cx,
-                    cy: header_cy,
-                    eye_scale,
-                    curious_floor: 0.0,
-                });
-            }
-        }
-
-        y += header_h + 7.0;
-
-        // --- 2. Segmented Tab Bar: Controls | Network | Calendar | Alerts | Settings ---
-        let tab_bar_h = 22.0;
-        {
-            let mut pm = self.pixmap.as_mut();
-            fill_rounded_rect(
-                &mut pm,
-                inner_x,
-                y,
-                inner_w,
-                tab_bar_h,
-                8.0,
-                with_alpha(Color::WHITE, 0.055 * alpha),
-                scale,
-                clip,
-            );
-            let tabs = [
-                (HubTab::Controls, "Controls"),
-                (HubTab::Network, "Network"),
-                (HubTab::Calendar, "Calendar"),
-                (HubTab::Alerts, "Alerts"),
-                (HubTab::Settings, "Settings"),
-            ];
-            let unread = state.unread_notification_count();
-            let seg_w = (inner_w - 4.0) / tabs.len() as f32;
-            for (i, (tab, label)) in tabs.iter().enumerate() {
-                let tx = inner_x + 2.0 + i as f32 * seg_w;
-                let active = state.hub_tab == *tab;
-                let hovered = state.hovered_action == Some(HitAction::SelectTab(*tab));
-                if active {
-                    fill_rounded_rect(
-                        &mut pm,
-                        tx,
-                        y + 2.0,
-                        seg_w,
-                        tab_bar_h - 4.0,
-                        6.5,
-                        with_alpha(accent, 0.18 * alpha),
-                        scale,
-                        clip,
-                    );
-                    stroke_rounded_rect(
-                        &mut pm,
-                        tx + 0.5,
-                        y + 2.5,
-                        seg_w - 1.0,
-                        tab_bar_h - 5.0,
-                        6.0,
-                        0.8,
-                        with_alpha(accent, 0.28 * alpha),
-                        scale,
-                        clip,
-                    );
-                } else if hovered {
-                    fill_rounded_rect(
-                        &mut pm,
-                        tx,
-                        y + 2.0,
-                        seg_w,
-                        tab_bar_h - 4.0,
-                        6.5,
-                        with_alpha(Color::WHITE, 0.08 * alpha),
-                        scale,
-                        clip,
-                    );
-                }
-                let t_style =
-                    TextStyle::medium(&font, 11.0, if active { primary } else { secondary });
-                let lw = self.text.measure_width(label, &t_style);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    label,
-                    tx + (seg_w - lw) * 0.5,
-                    y,
-                    tab_bar_h,
-                    scale,
-                    &t_style,
-                    clip,
-                );
-                // Subtle unread indicator dot on the Alerts tab
-                if *tab == HubTab::Alerts && unread > 0 && !active {
-                    fill_circle(
-                        &mut pm,
-                        tx + (seg_w + lw) * 0.5 + 5.0,
-                        y + tab_bar_h * 0.5 - 3.5,
-                        2.4,
-                        with_alpha(accent, alpha),
-                        scale,
-                        clip,
-                    );
-                }
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(tx, y, seg_w, tab_bar_h),
-                        action: HitAction::SelectTab(*tab),
-                    });
-                }
-            }
-        }
-
-        y += tab_bar_h + 8.0;
-
-        // --- 3. Active Tab Body ---
-        match state.hub_tab {
-            HubTab::Controls => {
-                self.render_hub_controls_tab(
-                    state,
-                    geom,
-                    inner_x,
-                    inner_w,
-                    y,
-                    slide_y,
-                    alpha,
-                    scale,
-                    clip,
-                    interactive,
-                );
-            }
-            HubTab::Network => {
-                self.render_hub_network_tab(
-                    state,
-                    inner_x,
-                    inner_w,
-                    y,
-                    alpha,
-                    scale,
-                    clip,
-                    interactive,
-                );
-            }
-            HubTab::Calendar => {
-                self.render_hub_calendar_tab(
-                    state,
-                    inner_x,
-                    inner_w,
-                    y,
-                    alpha,
-                    scale,
-                    clip,
-                    interactive,
-                );
-            }
-            HubTab::Alerts => {
-                self.render_hub_alerts_tab(
-                    state,
-                    inner_x,
-                    inner_w,
-                    y,
-                    alpha,
-                    scale,
-                    clip,
-                    interactive,
-                );
-            }
-            HubTab::Settings => {
-                self.render_hub_settings_tab(
-                    state,
-                    inner_x,
-                    inner_w,
-                    y,
-                    alpha,
-                    scale,
-                    clip,
-                    interactive,
-                );
-            }
-        }
-        hub_eye_anchor
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_hub_controls_tab(
-        &mut self,
-        state: &mut NotchState,
-        geom: &NotchGeometry,
-        inner_x: f32,
-        inner_w: f32,
-        mut y: f32,
-        slide_y: f32,
-        alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
     ) {
+        let (r, _) = geom.clamped_radii();
+        let shoulder_y = geom.height - 2.0;
+        let inset = (r * 0.62).clamp(5.0, 14.0);
+        let tuck = state.springs.eye_sleepy.unit_clamped();
+        let snap = state.springs.claw_snap.unit_clamped();
+        let interactive = matches!(state.mode, NotchMode::Idle);
+        let shell = state.colors.background_bottom;
         let mut pm = self.pixmap.as_mut();
-        let font = state.config.appearance.font_family.clone();
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let accent_sec = state.colors.accent_secondary;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-        let track_bg = Color::from_rgba(1.0, 1.0, 1.0, 0.11).unwrap();
-
-        // 1. MPRIS Media Card (when active, cohesive monochrome accent)
-        if state.config.modules.media && state.media.active {
-            let card_h = 50.0;
-            fill_rounded_rect(
-                &mut pm, inner_x, y, inner_w, card_h, 11.0, elevated, scale, clip,
-            );
-
-            let badge_x = inner_x + 10.0;
-            fill_rounded_rect(
-                &mut pm,
-                badge_x - 2.0,
-                y + 9.0,
-                25.0,
-                22.0,
-                6.5,
-                with_alpha(accent, 0.14 * alpha),
-                scale,
-                clip,
-            );
-            draw_equalizer(
-                &mut pm,
-                badge_x + 1.8,
-                y + 20.0,
-                state.eq_bar_levels(),
-                with_alpha(accent, alpha),
-                scale,
-                clip,
-            );
-
-            let controls_w = 86.0;
-            let text_x = inner_x + 41.0;
-            let text_max_w = (inner_w - 41.0 - controls_w - 10.0).max(40.0);
-
-            let title = if state.media.title.is_empty() {
-                state.media.player_name.as_str()
-            } else {
-                state.media.title.as_str()
-            };
-            let title_style = TextStyle::semibold(&font, 12.0, primary).with_max_width(text_max_w);
-            self.text
-                .draw_text(&mut pm, title, text_x, y + 6.0, scale, &title_style, clip);
-
-            let subtitle = if state.media.artist.is_empty() {
-                state.media.player_name.as_str()
-            } else {
-                state.media.artist.as_str()
-            };
-            let sub_style = TextStyle::regular(&font, 10.5, secondary).with_max_width(text_max_w);
-            self.text
-                .draw_text(&mut pm, subtitle, text_x, y + 21.0, scale, &sub_style, clip);
-
-            let btn_y = y + 8.0;
-            let btn_size = 24.0;
-            let btns_start = inner_x + inner_w - controls_w - 4.0;
-            let buttons = [
-                (btns_start, HitAction::MediaPrev),
-                (btns_start + 28.0, HitAction::MediaPlayPause),
-                (btns_start + 56.0, HitAction::MediaNext),
-            ];
-            for (bx, action) in buttons {
-                let is_hov = state.hovered_action == Some(action);
-                let bg = if action == HitAction::MediaPlayPause {
-                    with_alpha(accent, if is_hov { 0.28 * alpha } else { 0.18 * alpha })
-                } else if is_hov {
-                    with_alpha(Color::WHITE, 0.12 * alpha)
-                } else {
-                    Color::TRANSPARENT
-                };
-                if bg.alpha() > 0.004 {
-                    fill_rounded_rect(
-                        &mut pm, bx, btn_y, btn_size, btn_size, 12.0, bg, scale, clip,
-                    );
-                }
-                let cx = bx + btn_size * 0.5;
-                let cy = btn_y + btn_size * 0.5;
-                match action {
-                    HitAction::MediaPrev => {
-                        draw_icon_media_prev(&mut pm, cx, cy, 10.5, primary, scale, clip)
-                    }
-                    HitAction::MediaPlayPause => draw_icon_media_play_pause(
-                        &mut pm,
-                        cx,
-                        cy,
-                        11.0,
-                        state.media.playing,
-                        primary,
-                        scale,
-                        clip,
-                    ),
-                    HitAction::MediaNext => {
-                        draw_icon_media_next(&mut pm, cx, cy, 10.5, primary, scale, clip)
-                    }
-                    _ => {}
-                }
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(bx, btn_y, btn_size, btn_size),
-                        action,
-                    });
-                }
-            }
-
-            let prog_x = inner_x + 11.0;
-            let prog_w = inner_w - 22.0;
-            let prog_y = y + card_h - 8.0;
-            fill_rounded_rect(
-                &mut pm,
-                prog_x,
-                prog_y,
-                prog_w,
-                2.8,
-                1.4,
-                with_alpha(Color::WHITE, 0.11 * alpha),
-                scale,
-                clip,
-            );
-            let frac = state.springs.media_progress.unit_clamped();
-            if frac > 0.005 {
-                fill_rounded_rect(
-                    &mut pm,
-                    prog_x,
-                    prog_y,
-                    (prog_w * frac).max(3.0),
-                    2.8,
-                    1.4,
-                    with_alpha(accent, alpha),
-                    scale,
-                    clip,
-                );
-            }
-
-            y += card_h + 7.0;
-        }
-
-        // 2. Unified Monochrome Sliders Stack (Volume, Display, External Monitors, Keyboard)
-        let row_h = 26.0;
-        let icon_w = 23.0;
-        let label_w = 88.0;
-        let readout_w = 38.0;
-        let slider_x = inner_x + icon_w + label_w;
-        let slider_w = (inner_w - icon_w - label_w - readout_w - 8.0).max(60.0);
-
-        if state.config.modules.audio && state.audio_available {
-            let cy = y + row_h * 0.5;
-            if state.hovered_action == Some(HitAction::AudioMute) {
-                fill_rounded_rect(
-                    &mut pm,
-                    inner_x - 2.0,
-                    y + 2.0,
-                    22.0,
-                    22.0,
-                    6.0,
-                    with_alpha(Color::WHITE, 0.12 * alpha),
-                    scale,
-                    clip,
-                );
-            }
-            let spk_col = if state.audio_muted {
-                with_alpha(state.colors.urgency_critical, alpha)
-            } else {
-                primary
-            };
-            draw_icon_speaker(
-                &mut pm,
-                inner_x + 9.0,
-                cy,
-                12.5,
-                state.audio_muted,
-                spk_col,
-                scale,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(inner_x - 2.0, y + 2.0, 22.0, row_h - 4.0),
-                    action: HitAction::AudioMute,
-                });
-            }
-
-            let lbl_style = TextStyle::medium(&font, 11.5, secondary).with_max_width(label_w - 6.0);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                "Volume",
-                inner_x + icon_w,
-                y,
-                row_h,
-                scale,
-                &lbl_style,
-                clip,
-            );
-
-            let highlighted = matches!(state.hovered_action, Some(HitAction::AudioSlider { .. }))
-                || matches!(state.drag_target, Some(DragTarget::Audio { .. }));
-            draw_slider(
-                &mut pm,
-                slider_x,
-                cy,
-                slider_w,
-                5.5,
-                if state.audio_muted {
-                    0.0
-                } else {
-                    state.springs.volume.unit_clamped()
-                },
-                if state.audio_muted {
-                    state.colors.text_secondary
-                } else {
-                    accent
-                },
-                track_bg,
-                highlighted,
-                alpha,
-                scale,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(slider_x - 4.0, y, slider_w + 8.0, row_h),
-                    action: HitAction::AudioSlider {
-                        x: slider_x,
-                        w: slider_w,
-                    },
-                });
-            }
-
-            let val_text = if state.audio_muted {
-                "Mute".to_string()
-            } else {
-                format!("{}%", state.audio_volume)
-            };
-            let val_style = TextStyle::medium(&font, 11.0, primary);
-            let vw = self.text.measure_width(&val_text, &val_style);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                &val_text,
-                inner_x + inner_w - vw,
-                y,
-                row_h,
-                scale,
-                &val_style,
-                clip,
-            );
-            y += row_h + 2.0;
-
-            // Compact Audio quick pills: [Mic On/Muted] + [Output: Speakers ⇄]
-            let pill_h = 21.0;
-            let half_w = (inner_w - 8.0) * 0.5;
-
-            let mic_hov = state.hovered_action == Some(HitAction::AudioMicMute);
-            let mic_bg = if state.audio_mic_muted {
-                with_alpha(state.colors.urgency_critical, 0.18 * alpha)
-            } else if mic_hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(
-                &mut pm, inner_x, y, half_w, pill_h, 7.0, mic_bg, scale, clip,
-            );
-            let mic_col = if state.audio_mic_muted {
-                with_alpha(state.colors.urgency_critical, alpha)
-            } else {
-                primary
-            };
-            draw_icon_mic(
-                &mut pm,
-                inner_x + 14.0,
-                y + pill_h * 0.5,
-                11.0,
-                state.audio_mic_muted,
-                mic_col,
-                scale,
-                clip,
-            );
-            let mic_txt = if state.audio_mic_muted {
-                "Mic Muted"
-            } else {
-                "Mic Active"
-            };
-            let p_style = TextStyle::medium(
-                &font,
-                10.5,
-                if state.audio_mic_muted {
-                    mic_col
-                } else {
-                    secondary
-                },
-            );
-            self.text.draw_text_centered_y(
-                &mut pm,
-                mic_txt,
-                inner_x + 26.0,
-                y,
-                pill_h,
-                scale,
-                &p_style,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(inner_x, y, half_w, pill_h),
-                    action: HitAction::AudioMicMute,
-                });
-            }
-
-            let sink_x = inner_x + half_w + 8.0;
-            let sink_hov = state.hovered_action == Some(HitAction::AudioCycleSink);
-            fill_rounded_rect(
-                &mut pm,
-                sink_x,
-                y,
-                half_w,
-                pill_h,
-                7.0,
-                if sink_hov {
-                    with_alpha(Color::WHITE, 0.14 * alpha)
-                } else {
-                    elevated
-                },
-                scale,
-                clip,
-            );
-            draw_icon_speaker(
-                &mut pm,
-                sink_x + 14.0,
-                y + pill_h * 0.5,
-                10.5,
-                false,
-                primary,
-                scale,
-                clip,
-            );
-            let sink_txt = format!("Output: {}", state.audio_sink_label);
-            let s_style = TextStyle::medium(&font, 10.5, secondary).with_max_width(half_w - 32.0);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                &sink_txt,
-                sink_x + 26.0,
-                y,
-                pill_h,
-                scale,
-                &s_style,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(sink_x, y, half_w, pill_h),
-                    action: HitAction::AudioCycleSink,
-                });
-            }
-
-            y += pill_h + 6.0;
-        }
-
-        // Internal Display Brightness (unified accent)
-        if state.config.brightness.enable_internal {
-            if let Some(internal) = state.internal_backlight.clone() {
-                let cy = y + row_h * 0.5;
-                draw_icon_sun(&mut pm, inner_x + 9.0, cy, 12.5, primary, scale, clip);
-                let lbl_style =
-                    TextStyle::medium(&font, 11.5, secondary).with_max_width(label_w - 6.0);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    "Display",
-                    inner_x + icon_w,
-                    y,
-                    row_h,
-                    scale,
-                    &lbl_style,
-                    clip,
-                );
-                let highlighted = matches!(
-                    state.hovered_action,
-                    Some(HitAction::InternalBrightnessSlider { .. })
-                ) || matches!(
-                    state.drag_target,
-                    Some(DragTarget::InternalBrightness { .. })
-                );
-                draw_slider(
-                    &mut pm,
-                    slider_x,
-                    cy,
-                    slider_w,
-                    5.5,
-                    state.springs.internal_brightness.unit_clamped(),
-                    accent,
-                    track_bg,
-                    highlighted,
-                    alpha,
-                    scale,
-                    clip,
-                );
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(slider_x - 4.0, y, slider_w + 8.0, row_h),
-                        action: HitAction::InternalBrightnessSlider {
-                            x: slider_x,
-                            w: slider_w,
-                        },
-                    });
-                }
-                let val_text = format!("{}%", internal.percent);
-                let val_style = TextStyle::medium(&font, 11.0, primary);
-                let vw = self.text.measure_width(&val_text, &val_style);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &val_text,
-                    inner_x + inner_w - vw,
-                    y,
-                    row_h,
-                    scale,
-                    &val_style,
-                    clip,
-                );
-                y += row_h + 2.0;
-            }
-        }
-
-        // External DDC/CI Monitors (unified accent)
-        if state.config.brightness.enable_ddcutil {
-            let displays = state.external_displays.clone();
-            for disp in displays.iter().take(3) {
-                let cy = y + row_h * 0.5;
-                draw_icon_monitor(&mut pm, inner_x + 9.0, cy, 12.5, primary, scale, clip);
-                let lbl_style =
-                    TextStyle::medium(&font, 11.5, secondary).with_max_width(label_w - 6.0);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &disp.name,
-                    inner_x + icon_w,
-                    y,
-                    row_h,
-                    scale,
-                    &lbl_style,
-                    clip,
-                );
-                let highlighted = matches!(
-                    state.hovered_action,
-                    Some(HitAction::ExternalBrightnessSlider { bus, .. }) if bus == disp.bus
-                ) || matches!(
-                    state.drag_target,
-                    Some(DragTarget::ExternalBrightness { bus, .. }) if bus == disp.bus
-                );
-                let val = state.springs.external_value(disp.bus, disp.brightness);
-                draw_slider(
-                    &mut pm,
-                    slider_x,
-                    cy,
-                    slider_w,
-                    5.5,
-                    val,
-                    accent,
-                    track_bg,
-                    highlighted,
-                    alpha,
-                    scale,
-                    clip,
-                );
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(slider_x - 4.0, y, slider_w + 8.0, row_h),
-                        action: HitAction::ExternalBrightnessSlider {
-                            bus: disp.bus,
-                            x: slider_x,
-                            w: slider_w,
-                        },
-                    });
-                }
-                let val_text = format!("{}%", disp.brightness);
-                let val_style = TextStyle::medium(&font, 11.0, primary);
-                let vw = self.text.measure_width(&val_text, &val_style);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &val_text,
-                    inner_x + inner_w - vw,
-                    y,
-                    row_h,
-                    scale,
-                    &val_style,
-                    clip,
-                );
-                y += row_h + 2.0;
-            }
-        }
-
-        // Keyboard Backlight (unified accent)
-        if state.config.brightness.enable_kbd_backlight {
-            if let Some(kbd) = state.kbd_backlight {
-                let cy = y + row_h * 0.5;
-                draw_icon_kbd_light(&mut pm, inner_x + 9.0, cy, 12.5, primary, scale, clip);
-                let lbl_style =
-                    TextStyle::medium(&font, 11.5, secondary).with_max_width(label_w - 6.0);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    "Keyboard",
-                    inner_x + icon_w,
-                    y,
-                    row_h,
-                    scale,
-                    &lbl_style,
-                    clip,
-                );
-                if kbd.is_discrete() {
-                    let off_w = 28.0;
-                    let off_hov =
-                        state.hovered_action == Some(HitAction::KbdBacklightLevel { level: 0 });
-                    let off_bg = if kbd.level == 0 {
-                        with_alpha(accent, 0.24 * alpha)
-                    } else if off_hov {
-                        with_alpha(Color::WHITE, 0.14 * alpha)
-                    } else {
-                        with_alpha(track_bg, alpha)
-                    };
-                    fill_rounded_rect(
-                        &mut pm,
-                        slider_x,
-                        cy - 8.0,
-                        off_w,
-                        16.0,
-                        5.0,
-                        off_bg,
-                        scale,
-                        clip,
-                    );
-                    let off_style = TextStyle::medium(
-                        &font,
-                        10.0,
-                        if kbd.level == 0 { primary } else { secondary },
-                    );
-                    let ow = self.text.measure_width("Off", &off_style);
-                    self.text.draw_text_centered_y(
-                        &mut pm,
-                        "Off",
-                        slider_x + (off_w - ow) * 0.5,
-                        cy - 8.0,
-                        16.0,
-                        scale,
-                        &off_style,
-                        clip,
-                    );
-                    if interactive {
-                        state.hit_regions.push(HitRegion {
-                            rect: RectF::new(slider_x, y + 2.0, off_w, row_h - 4.0),
-                            action: HitAction::KbdBacklightLevel { level: 0 },
-                        });
-                    }
-
-                    let blocks_x = slider_x + off_w + 6.0;
-                    let blocks_w = (slider_w - off_w - 6.0).max(32.0);
-                    let hovered_lvl = match state.hovered_action {
-                        Some(HitAction::KbdBacklightLevel { level }) if level > 0 => Some(level),
-                        _ => None,
-                    };
-                    draw_discrete_blocks(
-                        &mut pm,
-                        blocks_x,
-                        cy,
-                        blocks_w,
-                        9.0,
-                        kbd.level,
-                        kbd.max,
-                        accent,
-                        track_bg,
-                        hovered_lvl,
-                        alpha,
-                        scale,
-                        clip,
-                    );
-                    if interactive {
-                        let count = kbd.max.clamp(1, 10);
-                        let gap = 5.0;
-                        let seg_w = ((blocks_w - gap * (count - 1) as f32) / count as f32).max(6.0);
-                        for lvl in 1..=count {
-                            let sx = blocks_x + (lvl - 1) as f32 * (seg_w + gap);
-                            state.hit_regions.push(HitRegion {
-                                rect: RectF::new(sx - 2.0, y + 2.0, seg_w + 4.0, row_h - 4.0),
-                                action: HitAction::KbdBacklightLevel { level: lvl },
-                            });
-                        }
-                    }
-                } else {
-                    let highlighted =
-                        matches!(
-                            state.hovered_action,
-                            Some(HitAction::KbdBacklightSlider { .. })
-                        ) || matches!(state.drag_target, Some(DragTarget::KbdBacklight { .. }));
-                    draw_slider(
-                        &mut pm,
-                        slider_x,
-                        cy,
-                        slider_w,
-                        5.5,
-                        state.springs.kbd_backlight.unit_clamped(),
-                        accent,
-                        track_bg,
-                        highlighted,
-                        alpha,
-                        scale,
-                        clip,
-                    );
-                    if interactive {
-                        state.hit_regions.push(HitRegion {
-                            rect: RectF::new(slider_x - 4.0, y, slider_w + 8.0, row_h),
-                            action: HitAction::KbdBacklightSlider {
-                                x: slider_x,
-                                w: slider_w,
-                            },
-                        });
-                    }
-                }
-                let val_text = if kbd.level == 0 {
-                    "Off".to_string()
-                } else if kbd.is_discrete() {
-                    format!("{}/{}", kbd.level, kbd.max)
-                } else {
-                    format!("{}%", (kbd.normalized() * 100.0).round() as u8)
-                };
-                let val_style = TextStyle::medium(&font, 11.0, primary);
-                let vw = self.text.measure_width(&val_text, &val_style);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &val_text,
-                    inner_x + inner_w - vw,
-                    y,
-                    row_h,
-                    scale,
-                    &val_style,
-                    clip,
-                );
-                y += row_h + 4.0;
-            }
-        }
-
-        // 3. System Telemetry & Network Speed Strip (CPU | RAM | NET — sampled ONLY while Hub open!)
-        if state.config.modules.telemetry || state.config.modules.network {
-            y += 2.0;
-            let card_h = 36.0;
-            let gap = 7.0;
-            let col_w = (inner_w - gap * 2.0) / 3.0;
-
-            // CPU mini-card
-            fill_rounded_rect(
-                &mut pm, inner_x, y, col_w, card_h, 8.5, elevated, scale, clip,
-            );
-            let k_style = TextStyle::medium(&font, 10.0, secondary);
-            let v_style = TextStyle::semibold(&font, 11.0, primary);
-            self.text.draw_text(
-                &mut pm,
-                "CPU",
-                inner_x + 9.0,
-                y + 6.0,
-                scale,
-                &k_style,
-                clip,
-            );
-            let cpu_txt = format!("{:.0}%", state.telemetry.cpu_percent);
-            let cw = self.text.measure_width(&cpu_txt, &v_style);
-            self.text.draw_text(
-                &mut pm,
-                &cpu_txt,
-                inner_x + col_w - cw - 9.0,
-                y + 5.5,
-                scale,
-                &v_style,
-                clip,
-            );
-            fill_rounded_rect(
-                &mut pm,
-                inner_x + 9.0,
-                y + card_h - 9.0,
-                col_w - 18.0,
-                3.0,
-                1.5,
-                with_alpha(track_bg, alpha),
-                scale,
-                clip,
-            );
-            let cpu_frac = (state.telemetry.cpu_percent / 100.0).clamp(0.0, 1.0);
-            if cpu_frac > 0.01 {
-                fill_rounded_rect(
-                    &mut pm,
-                    inner_x + 9.0,
-                    y + card_h - 9.0,
-                    ((col_w - 18.0) * cpu_frac).max(3.0),
-                    3.0,
-                    1.5,
-                    with_alpha(accent, 0.85 * alpha),
-                    scale,
-                    clip,
-                );
-            }
-
-            // RAM mini-card
-            let ram_x = inner_x + col_w + gap;
-            fill_rounded_rect(&mut pm, ram_x, y, col_w, card_h, 8.5, elevated, scale, clip);
-            self.text
-                .draw_text(&mut pm, "RAM", ram_x + 9.0, y + 6.0, scale, &k_style, clip);
-            let ram_txt = if state.telemetry.ram_total_gib > 0.0 {
-                format!(
-                    "{:.1}/{:.0}G",
-                    state.telemetry.ram_used_gib, state.telemetry.ram_total_gib
+        for is_cpu in [false, true] {
+            let (side, x, lvl_spring, pct) = if is_cpu {
+                (
+                    1.0,
+                    geom.right() - inset,
+                    &state.springs.cpu_level,
+                    state.telemetry.cpu_percent,
                 )
             } else {
-                "—".into()
+                (
+                    -1.0,
+                    geom.left() + inset,
+                    &state.springs.ram_level,
+                    state.telemetry.ram_percent,
+                )
             };
-            let rw = self.text.measure_width(&ram_txt, &v_style);
-            self.text.draw_text(
-                &mut pm,
-                &ram_txt,
-                ram_x + col_w - rw - 9.0,
-                y + 5.5,
-                scale,
-                &v_style,
-                clip,
-            );
-            fill_rounded_rect(
-                &mut pm,
-                ram_x + 9.0,
-                y + card_h - 9.0,
-                col_w - 18.0,
-                3.0,
-                1.5,
-                with_alpha(track_bg, alpha),
-                scale,
-                clip,
-            );
-            let ram_frac = (state.telemetry.ram_percent / 100.0).clamp(0.0, 1.0);
-            if ram_frac > 0.01 {
-                fill_rounded_rect(
-                    &mut pm,
-                    ram_x + 9.0,
-                    y + card_h - 9.0,
-                    ((col_w - 18.0) * ram_frac).max(3.0),
-                    3.0,
-                    1.5,
-                    with_alpha(accent_sec, 0.9 * alpha),
-                    scale,
-                    clip,
-                );
-            }
-
-            // NET Speed + Active Connection mini-card (clicking jumps to Network tab!)
-            let net_x = ram_x + col_w + gap;
-            let net_hov = state.hovered_action == Some(HitAction::SelectTab(HubTab::Network));
-            fill_rounded_rect(
-                &mut pm,
-                net_x,
-                y,
-                col_w,
-                card_h,
-                8.5,
-                if net_hov {
-                    with_alpha(Color::WHITE, 0.14 * alpha)
-                } else {
-                    elevated
-                },
-                scale,
-                clip,
-            );
-            if state.network.is_wifi {
-                draw_icon_wifi(
-                    &mut pm,
-                    net_x + 13.0,
-                    y + 11.0,
-                    10.5,
-                    state.network.signal,
-                    state.network.connected,
-                    primary,
-                    scale,
-                    clip,
-                );
+            let level = if lvl_spring.current > 0.001 || lvl_spring.target > 0.001 {
+                lvl_spring.unit_clamped()
             } else {
-                draw_icon_ethernet(&mut pm, net_x + 13.0, y + 11.0, 10.5, primary, scale, clip);
-            }
-            let net_name = if state.network.connected && !state.network.active_name.is_empty() {
-                state.network.active_name.as_str()
-            } else if state.network.connected {
-                "Online"
-            } else {
-                "Offline"
+                (pct / 100.0).clamp(0.0, 1.0)
             };
-            let n_lbl = TextStyle::medium(&font, 10.0, primary).with_max_width(col_w - 28.0);
-            self.text.draw_text(
-                &mut pm,
-                net_name,
-                net_x + 23.0,
-                y + 5.5,
-                scale,
-                &n_lbl,
-                clip,
-            );
-
-            let speed_txt = format!(
-                "↓{}  ↑{}",
-                format_net_speed(state.telemetry.net_rx_bps),
-                format_net_speed(state.telemetry.net_tx_bps)
-            );
-            let sp_style = TextStyle::regular(&font, 9.8, secondary).with_max_width(col_w - 16.0);
-            self.text.draw_text(
-                &mut pm,
-                &speed_txt,
-                net_x + 9.0,
-                y + 20.0,
-                scale,
-                &sp_style,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(net_x, y, col_w, card_h),
-                    action: HitAction::SelectTab(HubTab::Network),
-                });
-            }
-
-            y += card_h + 6.0;
-        }
-
-        // 3b. Native System Tray Strip (shown whenever SNI tray items are present)
-        if state.config.modules.tray && !state.tray_items.is_empty() {
-            let strip_h = 26.0;
-            fill_rounded_rect(
-                &mut pm, inner_x, y, inner_w, strip_h, 8.5, elevated, scale, clip,
-            );
-            let lbl_style = TextStyle::medium(&font, 10.0, secondary);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                "Tray",
-                inner_x + 9.0,
-                y,
-                strip_h,
-                scale,
-                &lbl_style,
-                clip,
-            );
-
-            let mut tx = inner_x + 42.0;
-            let btn_sz = 20.0;
-            let icon_sz = 15.0;
-            let max_x = inner_x + inner_w - btn_sz - 6.0;
-            for (idx, item) in state.tray_items.iter().enumerate() {
-                if tx > max_x {
-                    break;
-                }
-                let by = y + (strip_h - btn_sz) * 0.5;
-                let hov = state.hovered_action == Some(HitAction::TrayItem(idx));
-                if hov {
-                    fill_rounded_rect(
-                        &mut pm,
-                        tx,
-                        by,
-                        btn_sz,
-                        btn_sz,
-                        6.0,
-                        with_alpha(Color::WHITE, 0.14 * alpha),
-                        scale,
-                        clip,
-                    );
-                }
-                let ix = tx + (btn_sz - icon_sz) * 0.5;
-                let iy = by + (btn_sz - icon_sz) * 0.5;
-                if let Some(ref icon) = item.icon {
-                    draw_tray_icon_rgba(&mut pm, icon, ix, iy, icon_sz, alpha, scale, clip);
-                } else {
-                    fill_rounded_rect(
-                        &mut pm,
-                        ix,
-                        iy,
-                        icon_sz,
-                        icon_sz,
-                        4.0,
-                        with_alpha(accent, 0.14 * alpha),
-                        scale,
-                        clip,
-                    );
-                    let initial = item
-                        .display_label()
-                        .chars()
-                        .next()
-                        .unwrap_or('•')
-                        .to_ascii_uppercase()
-                        .to_string();
-                    let st = TextStyle::semibold(&font, 9.0, primary);
-                    let iw = self.text.measure_width(&initial, &st);
-                    self.text.draw_text_centered_y(
-                        &mut pm,
-                        &initial,
-                        ix + (icon_sz - iw) * 0.5,
-                        iy,
-                        icon_sz,
-                        scale,
-                        &st,
-                        clip,
-                    );
-                }
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(tx, y, btn_sz, strip_h),
-                        action: HitAction::TrayItem(idx),
-                    });
-                }
-                tx += btn_sz + 5.0;
-            }
-            y += strip_h + 6.0;
-        }
-
-        // 4. Clean Quick Info Footer (Full Date · Active Window / Hovered Tray | Battery)
-        let footer_y = (geom.height - 25.0 + slide_y).max(y + 2.0);
-        fill_rounded_rect(
-            &mut pm,
-            inner_x,
-            footer_y - 4.0,
-            inner_w,
-            1.0,
-            0.5,
-            with_alpha(Color::WHITE, 0.07 * alpha),
-            scale,
-            clip,
-        );
-
-        let mut right_used = 0.0_f32;
-        if state.config.modules.battery && state.battery.present {
-            let bat_txt = format!("{}%", state.battery.percent);
-            let bat_style = TextStyle::medium(&font, 10.5, secondary);
-            let bw = self.text.measure_width(&bat_txt, &bat_style);
-            let bx = inner_x + inner_w - bw;
-            self.text.draw_text_centered_y(
-                &mut pm, &bat_txt, bx, footer_y, 18.0, scale, &bat_style, clip,
-            );
-            draw_icon_battery(
-                &mut pm,
-                bx - 12.0,
-                footer_y + 9.0,
-                10.0,
-                state.battery.percent,
-                if state.show_low_battery_pill() {
-                    with_alpha(state.colors.urgency_critical, alpha)
-                } else {
-                    secondary
-                },
-                scale,
-                clip,
-            );
-            right_used = bw + 26.0;
-        }
-
-        let hovered_tray_label = match state.hovered_action {
-            Some(HitAction::TrayItem(idx)) => state
-                .tray_items
-                .get(idx)
-                .map(|t| format!("Tray  ·  {}", t.display_label())),
-            _ => None,
-        };
-        let left_footer = if let Some(tray_lbl) = hovered_tray_label {
-            tray_lbl
-        } else if state.active_window.is_empty() {
-            state.date_text.clone()
-        } else {
-            format!("{}  ·  {}", state.date_text, state.active_window)
-        };
-        let footer_style = TextStyle::regular(&font, 10.5, secondary)
-            .with_max_width((inner_w - right_used - 8.0).max(60.0));
-        self.text.draw_text_centered_y(
-            &mut pm,
-            &left_footer,
-            inner_x,
-            footer_y,
-            18.0,
-            scale,
-            &footer_style,
-            clip,
-        );
-    }
-
-    /// Render Hub Tab 2: Network & Connectivity (Live speed, IP, Wi-Fi/Bluetooth toggles, Wi-Fi list).
-    #[allow(clippy::too_many_arguments)]
-    fn render_hub_network_tab(
-        &mut self,
-        state: &mut NotchState,
-        inner_x: f32,
-        inner_w: f32,
-        mut y: f32,
-        alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
-    ) {
-        let mut pm = self.pixmap.as_mut();
-        let font = state.config.appearance.font_family.clone();
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-
-        // 1. Active Connection & Live Speed Card
-        let card_h = 50.0;
-        fill_rounded_rect(
-            &mut pm, inner_x, y, inner_w, card_h, 11.0, elevated, scale, clip,
-        );
-
-        if state.network.is_wifi {
-            draw_icon_wifi(
-                &mut pm,
-                inner_x + 20.0,
-                y + 25.0,
-                16.0,
-                state.network.signal,
-                state.network.connected,
-                with_alpha(accent, alpha),
-                scale,
-                clip,
-            );
-        } else {
-            draw_icon_ethernet(
-                &mut pm,
-                inner_x + 20.0,
-                y + 25.0,
-                16.0,
-                with_alpha(accent, alpha),
-                scale,
-                clip,
-            );
-        }
-
-        let title = if state.network.connected && !state.network.active_name.is_empty() {
-            state.network.active_name.clone()
-        } else if state.network.connected {
-            "Connected".into()
-        } else {
-            "Disconnected".into()
-        };
-        let t_style = TextStyle::semibold(&font, 12.5, primary).with_max_width(inner_w * 0.48);
-        self.text.draw_text(
-            &mut pm,
-            &title,
-            inner_x + 38.0,
-            y + 8.0,
-            scale,
-            &t_style,
-            clip,
-        );
-
-        let sub = if !state.network.ip_addr.is_empty() {
-            if !state.network.device.is_empty() {
-                format!("{}  ·  {}", state.network.device, state.network.ip_addr)
-            } else {
-                state.network.ip_addr.clone()
-            }
-        } else if state.network.wifi_enabled {
-            "Ready to connect".into()
-        } else {
-            "Wi-Fi radio off".into()
-        };
-        let sub_style = TextStyle::regular(&font, 10.5, secondary).with_max_width(inner_w * 0.52);
-        self.text.draw_text(
-            &mut pm,
-            &sub,
-            inner_x + 38.0,
-            y + 26.0,
-            scale,
-            &sub_style,
-            clip,
-        );
-
-        // Live throughput on right side of card
-        let rx_str = format!("↓ {}/s", format_net_speed(state.telemetry.net_rx_bps));
-        let tx_str = format!("↑ {}/s", format_net_speed(state.telemetry.net_tx_bps));
-        let spd_p = TextStyle::semibold(&font, 11.0, primary);
-        let spd_s = TextStyle::regular(&font, 10.5, secondary);
-        let rx_w = self.text.measure_width(&rx_str, &spd_p);
-        let tx_w = self.text.measure_width(&tx_str, &spd_s);
-        self.text.draw_text(
-            &mut pm,
-            &rx_str,
-            inner_x + inner_w - rx_w - 12.0,
-            y + 9.0,
-            scale,
-            &spd_p,
-            clip,
-        );
-        self.text.draw_text(
-            &mut pm,
-            &tx_str,
-            inner_x + inner_w - tx_w - 12.0,
-            y + 26.0,
-            scale,
-            &spd_s,
-            clip,
-        );
-
-        y += card_h + 8.0;
-
-        // 2. Quick Toggles Row: [Wi-Fi] [Bluetooth] [Rescan]
-        let btn_h = 24.0;
-        let gap = 7.0;
-        let btn_w = (inner_w - gap * 2.0) / 3.0;
-
-        let toggles = [
-            (
-                0,
-                if state.network.wifi_enabled {
-                    "Wi-Fi: On"
-                } else {
-                    "Wi-Fi: Off"
-                },
-                state.network.wifi_enabled,
-                HitAction::WifiToggle,
-            ),
-            (
-                1,
-                if state.network.bluetooth_enabled {
-                    "Bluetooth: On"
-                } else {
-                    "Bluetooth: Off"
-                },
-                state.network.bluetooth_enabled,
-                HitAction::BluetoothToggle,
-            ),
-            (2, "Rescan Wi-Fi", false, HitAction::WifiRescan),
-        ];
-
-        for (i, label, on, action) in toggles {
-            let bx = inner_x + i as f32 * (btn_w + gap);
-            let hov = state.hovered_action == Some(action);
-            let bg = if on {
-                with_alpha(accent, 0.22 * alpha)
-            } else if hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(&mut pm, bx, y, btn_w, btn_h, 7.5, bg, scale, clip);
-            if i == 1 {
-                draw_icon_bluetooth(
-                    &mut pm,
-                    bx + 13.0,
-                    y + btn_h * 0.5,
-                    11.0,
-                    if on {
-                        with_alpha(accent, alpha)
-                    } else {
-                        secondary
-                    },
-                    scale,
-                    clip,
-                );
-            }
-            let l_style = TextStyle::medium(&font, 10.5, if on { primary } else { secondary });
-            let lw = self.text.measure_width(label, &l_style);
-            let text_x = if i == 1 {
-                bx + 22.0
-            } else {
-                bx + (btn_w - lw) * 0.5
-            };
-            self.text
-                .draw_text_centered_y(&mut pm, label, text_x, y, btn_h, scale, &l_style, clip);
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(bx, y, btn_w, btn_h),
-                    action,
-                });
-            }
-        }
-
-        y += btn_h + 8.0;
-
-        // 3. Available Wi-Fi Networks List (clickable connect / disconnect)
-        let row_h = 24.0;
-        if state.network.wifi_networks.is_empty() {
-            fill_rounded_rect(
-                &mut pm,
-                inner_x,
-                y,
-                inner_w,
-                row_h + 4.0,
-                8.0,
-                elevated,
-                scale,
-                clip,
-            );
-            let msg = if !state.network.nmcli_available {
-                "NetworkManager (nmcli) not detected"
-            } else if !state.network.wifi_enabled {
-                "Turn on Wi-Fi to browse networks"
-            } else {
-                "No networks cached — click Rescan Wi-Fi"
-            };
-            let m_style = TextStyle::regular(&font, 10.5, secondary);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                msg,
-                inner_x + 12.0,
-                y,
-                row_h + 4.0,
-                scale,
-                &m_style,
-                clip,
-            );
-        } else {
-            let nets = state.network.wifi_networks.clone();
-            for (idx, net) in nets.iter().take(5).enumerate() {
-                let hov = state.hovered_action == Some(HitAction::WifiConnect(idx));
-                let bg = if net.in_use {
-                    with_alpha(accent, 0.16 * alpha)
-                } else if hov {
-                    with_alpha(Color::WHITE, 0.11 * alpha)
-                } else {
-                    with_alpha(Color::WHITE, 0.045 * alpha)
-                };
-                fill_rounded_rect(&mut pm, inner_x, y, inner_w, row_h, 7.0, bg, scale, clip);
-
-                draw_icon_wifi(
-                    &mut pm,
-                    inner_x + 14.0,
-                    y + row_h * 0.5,
-                    11.5,
-                    net.signal,
-                    true,
-                    if net.in_use {
-                        with_alpha(accent, alpha)
-                    } else {
-                        secondary
-                    },
-                    scale,
-                    clip,
-                );
-
-                let ssid_style =
-                    TextStyle::medium(&font, 11.0, if net.in_use { primary } else { secondary })
-                        .with_max_width(inner_w - 110.0);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &net.ssid,
-                    inner_x + 28.0,
-                    y,
-                    row_h,
-                    scale,
-                    &ssid_style,
-                    clip,
-                );
-
-                let right_txt = if net.in_use {
-                    "Connected".to_string()
-                } else {
-                    format!("{}%", net.signal)
-                };
-                let r_style = TextStyle::regular(
-                    &font,
-                    10.0,
-                    if net.in_use {
-                        with_alpha(accent, alpha)
-                    } else {
-                        secondary
-                    },
-                );
-                let rw = self.text.measure_width(&right_txt, &r_style);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &right_txt,
-                    inner_x + inner_w - rw - 10.0,
-                    y,
-                    row_h,
-                    scale,
-                    &r_style,
-                    clip,
-                );
-                if net.secured {
-                    draw_icon_lock(
-                        &mut pm,
-                        inner_x + inner_w - rw - 20.0,
-                        y + row_h * 0.5,
-                        8.5,
-                        secondary,
-                        scale,
-                        clip,
-                    );
-                }
-                if interactive {
-                    state.hit_regions.push(HitRegion {
-                        rect: RectF::new(inner_x, y, inner_w, row_h),
-                        action: HitAction::WifiConnect(idx),
-                    });
-                }
-                y += row_h + 2.5;
-            }
-        }
-    }
-
-    /// Render Hub Tab: Monday-first monthly Calendar with month navigation.
-    #[allow(clippy::too_many_arguments)]
-    fn render_hub_calendar_tab(
-        &mut self,
-        state: &mut NotchState,
-        inner_x: f32,
-        inner_w: f32,
-        mut y: f32,
-        alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
-    ) {
-        let mut pm = self.pixmap.as_mut();
-        let font = state.config.appearance.font_family.clone();
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-
-        let today = Local::now().date_naive();
-        let year = state.calendar_year;
-        let month = state.calendar_month.clamp(1, 12);
-        let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(today);
-
-        // 1. Month header (title + subtitle) with ‹ Today › navigation pills
-        let title = first.format("%B %Y").to_string();
-        let title_style = TextStyle::semibold(&font, 14.0, primary).with_max_width(inner_w * 0.6);
-        self.text.draw_text(
-            &mut pm,
-            &title,
-            inner_x + 2.0,
-            y - 1.0,
-            scale,
-            &title_style,
-            clip,
-        );
-        let subtitle = format!(
-            "{}  ·  W{:02}",
-            today.format("%a, %b %-d"),
-            today.iso_week().week()
-        );
-        let sub_style = TextStyle::regular(&font, 10.5, secondary);
-        self.text.draw_text(
-            &mut pm,
-            &subtitle,
-            inner_x + 2.0,
-            y + 17.0,
-            scale,
-            &sub_style,
-            clip,
-        );
-
-        let btn_h = 22.0;
-        let btn_y = y + 5.0;
-        let arrow_w = 24.0;
-        let today_w = 52.0;
-        let next_x = inner_x + inner_w - arrow_w;
-        let today_x = next_x - 5.0 - today_w;
-        let prev_x = today_x - 5.0 - arrow_w;
-        let viewing_current = year == today.year() && month == today.month();
-        let buttons = [
-            (prev_x, arrow_w, "‹", HitAction::CalendarPrevMonth, false),
-            (
-                today_x,
-                today_w,
-                "Today",
-                HitAction::CalendarToday,
-                viewing_current,
-            ),
-            (next_x, arrow_w, "›", HitAction::CalendarNextMonth, false),
-        ];
-        for (bx, bw, label, action, active) in buttons {
-            let hovered = state.hovered_action == Some(action);
-            draw_pill_button(
-                &mut self.text,
-                &mut pm,
-                &font,
-                RectF::new(bx, btn_y, bw, btn_h),
-                label,
-                if label == "Today" { 10.5 } else { 13.0 },
+            let hovered = state.hovered_action == Some(HitAction::TelemetryBar { is_cpu });
+            let arm = CrabArm {
+                shoulder: (x, shoulder_y),
+                side,
+                level,
+                tuck,
+                snap,
                 hovered,
-                active,
-                state.colors.text_primary,
-                state.colors.text_secondary,
-                accent,
-                alpha,
-                scale,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(bx, btn_y, bw, btn_h),
-                    action,
-                });
-            }
-        }
-
-        y += 36.0;
-
-        // 2. Elevated calendar card: weekday row + 6x7 day grid
-        let card_pad = 8.0;
-        let wd_h = 20.0;
-        let row_h = 22.0;
-        let card_h = card_pad * 2.0 + wd_h + row_h * 6.0;
-        fill_rounded_rect(
-            &mut pm, inner_x, y, inner_w, card_h, 11.0, elevated, scale, clip,
-        );
-
-        let cell_w = (inner_w - card_pad * 2.0) / 7.0;
-        let grid_x = inner_x + card_pad;
-        let weekdays = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
-        for (i, wd) in weekdays.iter().enumerate() {
-            let weekend = i >= 5;
-            let col = with_alpha(
-                state.colors.text_secondary,
-                if weekend { 0.62 * alpha } else { 0.9 * alpha },
-            );
-            let st = TextStyle::medium(&font, 10.0, col);
-            let w = self.text.measure_width(wd, &st);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                wd,
-                grid_x + i as f32 * cell_w + (cell_w - w) * 0.5,
-                y + card_pad,
-                wd_h,
-                scale,
-                &st,
-                clip,
-            );
-        }
-        // Subtle hairline under weekday header
-        fill_rounded_rect(
-            &mut pm,
-            grid_x + 4.0,
-            y + card_pad + wd_h - 1.0,
-            inner_w - card_pad * 2.0 - 8.0,
-            0.8,
-            0.4,
-            with_alpha(Color::WHITE, 0.07 * alpha),
-            scale,
-            clip,
-        );
-
-        let offset = first.weekday().num_days_from_monday() as i64;
-        let grid_start = first - chrono::Duration::days(offset);
-        let grid_y = y + card_pad + wd_h;
-        for idx in 0..42i64 {
-            let day = grid_start + chrono::Duration::days(idx);
-            let row = (idx / 7) as f32;
-            let colm = (idx % 7) as usize;
-            let cx = grid_x + colm as f32 * cell_w;
-            let cy = grid_y + row * row_h;
-            let in_month = day.month() == month && day.year() == first.year();
-            let is_today = day == today;
-            let label = day.day().to_string();
-
-            let text_col = if is_today {
-                with_alpha(Color::from_rgba8(11, 13, 18, 255), alpha)
-            } else if !in_month {
-                with_alpha(state.colors.text_secondary, 0.28 * alpha)
-            } else if colm >= 5 {
-                with_alpha(state.colors.text_primary, 0.66 * alpha)
-            } else {
-                primary
             };
-
-            if is_today {
-                let pill_w = (cell_w - 8.0).clamp(18.0, 30.0);
-                fill_rounded_rect(
-                    &mut pm,
-                    cx + (cell_w - pill_w) * 0.5,
-                    cy + 2.0,
-                    pill_w,
-                    row_h - 4.0,
-                    (row_h - 4.0) * 0.5,
-                    with_alpha(accent, alpha),
-                    scale,
-                    clip,
-                );
-            }
-            let st = if is_today {
-                TextStyle::semibold(&font, 11.0, text_col)
-            } else {
-                TextStyle::regular(&font, 11.0, text_col)
-            };
-            let w = self.text.measure_width(&label, &st);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                &label,
-                cx + (cell_w - w) * 0.5,
-                cy,
-                row_h,
-                scale,
-                &st,
-                clip,
-            );
-        }
-    }
-
-    /// Render Hub Tab: Notification history (`Alerts`) with paging and per-item dismiss.
-    #[allow(clippy::too_many_arguments)]
-    fn render_hub_alerts_tab(
-        &mut self,
-        state: &mut NotchState,
-        inner_x: f32,
-        inner_w: f32,
-        mut y: f32,
-        alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
-    ) {
-        let mut pm = self.pixmap.as_mut();
-        let font = state.config.appearance.font_family.clone();
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-
-        let total = state.notification_history.len();
-        let pages = state.history_page_count();
-        let page = state.notif_history_page.min(pages - 1);
-
-        // 1. Action bar: title + count | ‹ page › | Clear All
-        let bar_h = 22.0;
-        let title_style = TextStyle::semibold(&font, 12.5, primary);
-        let tw = self.text.draw_text_centered_y(
-            &mut pm,
-            "Notifications",
-            inner_x + 2.0,
-            y,
-            bar_h,
-            scale,
-            &title_style,
-            clip,
-        );
-        let count_style = TextStyle::regular(&font, 11.0, secondary);
-        self.text.draw_text_centered_y(
-            &mut pm,
-            &total.to_string(),
-            inner_x + 2.0 + tw + 7.0,
-            y,
-            bar_h,
-            scale,
-            &count_style,
-            clip,
-        );
-
-        let clear_w = 64.0;
-        let arrow_w = 22.0;
-        let clear_x = inner_x + inner_w - clear_w;
-        let mut buttons: Vec<(f32, f32, &str, HitAction)> = Vec::with_capacity(3);
-        let right = clear_x - 8.0;
-        if pages > 1 {
-            let next_x = right - arrow_w;
-            let page_txt = format!("{}/{}", page + 1, pages);
-            let pg_style = TextStyle::regular(&font, 10.5, secondary);
-            let pw = self.text.measure_width(&page_txt, &pg_style);
-            let page_x = next_x - 6.0 - pw;
-            let prev_x = page_x - 6.0 - arrow_w;
-            self.text
-                .draw_text_centered_y(&mut pm, &page_txt, page_x, y, bar_h, scale, &pg_style, clip);
-            buttons.push((prev_x, arrow_w, "‹", HitAction::HistoryPrevPage));
-            buttons.push((next_x, arrow_w, "›", HitAction::HistoryNextPage));
-        }
-        if total > 0 {
-            buttons.push((clear_x, clear_w, "Clear All", HitAction::HistoryClearAll));
-        }
-        for (bx, bw, label, action) in buttons {
-            let hovered = state.hovered_action == Some(action);
-            let disabled = (action == HitAction::HistoryPrevPage && page == 0)
-                || (action == HitAction::HistoryNextPage && page + 1 >= pages);
-            draw_pill_button(
-                &mut self.text,
-                &mut pm,
-                &font,
-                RectF::new(bx, y, bw, bar_h),
-                label,
-                if bw > 30.0 { 10.5 } else { 13.0 },
-                hovered && !disabled,
-                false,
-                state.colors.text_primary,
-                state.colors.text_secondary,
-                accent,
-                if disabled { alpha * 0.4 } else { alpha },
-                scale,
-                clip,
-            );
-            if interactive && !disabled {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(bx, y, bw, bar_h),
-                    action,
-                });
-            }
-        }
-
-        y += 28.0;
-
-        // 2. Empty state
-        if total == 0 {
-            let card_h = 40.0;
-            fill_rounded_rect(
-                &mut pm, inner_x, y, inner_w, card_h, 10.0, elevated, scale, clip,
-            );
-            let st = TextStyle::medium(&font, 11.5, secondary);
-            let msg = "No notifications  ·  You're all caught up";
-            let w = self.text.measure_width(msg, &st);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                msg,
-                inner_x + (inner_w - w) * 0.5,
-                y,
-                card_h,
-                scale,
-                &st,
-                clip,
-            );
-            return;
-        }
-
-        // 3. Paged history cards
-        let card_h = 40.0;
-        let start = page * HISTORY_PAGE_SIZE;
-        let entries: Vec<(usize, NotificationHistoryEntry)> = state
-            .notification_history
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(HISTORY_PAGE_SIZE)
-            .map(|(i, e)| (i, e.clone()))
-            .collect();
-        for (global_idx, entry) in entries {
-            fill_rounded_rect(
-                &mut pm, inner_x, y, inner_w, card_h, 10.0, elevated, scale, clip,
-            );
-            let urg = match entry.urgency {
-                NotificationUrgency::Low => state.colors.urgency_low,
-                NotificationUrgency::Normal => state.colors.urgency_normal,
-                NotificationUrgency::Critical => state.colors.urgency_critical,
-            };
-            fill_rounded_rect(
-                &mut pm,
-                inner_x + 6.0,
-                y + 9.0,
-                2.5,
-                card_h - 18.0,
-                1.25,
-                with_alpha(urg, 0.9 * alpha),
-                scale,
-                clip,
-            );
-
-            let close_sz = 20.0;
-            let close_x = inner_x + inner_w - close_sz - 8.0;
-            let close_y = y + (card_h - close_sz) * 0.5;
-            let time_style = TextStyle::regular(&font, 10.0, secondary);
-            let time_w = self.text.measure_width(&entry.timestamp, &time_style);
-            let time_x = close_x - 8.0 - time_w;
-            let text_x = inner_x + 16.0;
-            let text_max = (time_x - text_x - 8.0).max(40.0);
-
-            let summary = if entry.summary.is_empty() {
-                entry.app_name.as_str()
-            } else {
-                entry.summary.as_str()
-            };
-            let sum_style = TextStyle::semibold(&font, 11.5, primary).with_max_width(text_max);
-            self.text
-                .draw_text(&mut pm, summary, text_x, y + 5.0, scale, &sum_style, clip);
-            self.text.draw_text(
-                &mut pm,
-                &entry.timestamp,
-                time_x,
-                y + 6.0,
-                scale,
-                &time_style,
-                clip,
-            );
-
-            let body_line = entry.body.replace('\n', " ");
-            let detail = match (entry.app_name.is_empty(), body_line.trim().is_empty()) {
-                (false, false) => format!("{}  ·  {}", entry.app_name, body_line.trim()),
-                (false, true) => entry.app_name.clone(),
-                (true, _) => body_line.trim().to_string(),
-            };
-            let det_style = TextStyle::regular(&font, 10.5, secondary)
-                .with_max_width((close_x - text_x - 8.0).max(40.0));
-            self.text
-                .draw_text(&mut pm, &detail, text_x, y + 21.0, scale, &det_style, clip);
-
-            let action = HitAction::HistoryDismiss(global_idx);
-            let hovered = state.hovered_action == Some(action);
-            if hovered {
-                fill_rounded_rect(
-                    &mut pm,
-                    close_x,
-                    close_y,
-                    close_sz,
-                    close_sz,
-                    close_sz * 0.5,
-                    with_alpha(Color::WHITE, 0.12 * alpha),
-                    scale,
-                    clip,
-                );
-            }
-            draw_icon_close(
-                &mut pm,
-                close_x + close_sz * 0.5,
-                close_y + close_sz * 0.5,
-                7.0,
-                if hovered { primary } else { secondary },
-                scale,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(close_x - 2.0, close_y - 2.0, close_sz + 4.0, close_sz + 4.0),
-                    action,
-                });
-            }
-            y += card_h + 6.0;
-        }
-    }
-
-    /// Render Hub Tab 3: Built-in Appearance & Direct Wallpaper Settings Panel.
-    #[allow(clippy::too_many_arguments)]
-    fn render_hub_settings_tab(
-        &mut self,
-        state: &mut NotchState,
-        inner_x: f32,
-        inner_w: f32,
-        mut y: f32,
-        alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-        interactive: bool,
-    ) {
-        let mut pm = self.pixmap.as_mut();
-        let font = state.config.appearance.font_family.clone();
-        let primary = with_alpha(state.colors.text_primary, alpha);
-        let secondary = with_alpha(state.colors.text_secondary, alpha);
-        let accent = state.colors.accent;
-        let elevated = with_alpha(state.colors.surface_elevated, alpha);
-        let track_bg = Color::from_rgba(1.0, 1.0, 1.0, 0.12).unwrap();
-
-        let sec_hdr = TextStyle::medium(&font, 10.5, secondary);
-
-        // 1. Minimalist Theme Presets Row
-        self.text
-            .draw_text(&mut pm, "Theme", inner_x, y, scale, &sec_hdr, clip);
-        y += 15.0;
-        let preset_h = 22.0;
-        let p_gap = 5.0;
-        let p_w = (inner_w - p_gap * (THEME_PRESETS.len() - 1) as f32) / THEME_PRESETS.len() as f32;
-        for (i, preset) in THEME_PRESETS.iter().enumerate() {
-            let px = inner_x + i as f32 * (p_w + p_gap);
-            let is_active = state
-                .config
-                .appearance
-                .background
-                .eq_ignore_ascii_case(preset.background);
-            let hov = state.hovered_action == Some(HitAction::ApplyThemePreset(i));
-            let bg = if is_active {
-                with_alpha(accent, 0.22 * alpha)
-            } else if hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(&mut pm, px, y, p_w, preset_h, 6.5, bg, scale, clip);
-            let l_style =
-                TextStyle::medium(&font, 10.5, if is_active { primary } else { secondary });
-            let lw = self.text.measure_width(preset.name, &l_style);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                preset.name,
-                px + (p_w - lw) * 0.5,
-                y,
-                preset_h,
-                scale,
-                &l_style,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(px, y, p_w, preset_h),
-                    action: HitAction::ApplyThemePreset(i),
-                });
-            }
-        }
-        y += preset_h + 8.0;
-
-        // 2. Accent Color Swatches + Live Muted Tint Slider
-        let sw_row_h = 22.0;
-        self.text.draw_text_centered_y(
-            &mut pm, "Accent", inner_x, y, sw_row_h, scale, &sec_hdr, clip,
-        );
-        let sw_start = inner_x + 62.0;
-        let sw_span = (inner_w - 62.0 - 18.0).max(120.0);
-        let sw_step = sw_span / (ACCENT_SWATCHES.len().saturating_sub(1).max(1) as f32);
-        for (i, &(_, hex)) in ACCENT_SWATCHES.iter().enumerate() {
-            let cx = sw_start + 9.0 + i as f32 * sw_step;
-            let cy = y + sw_row_h * 0.5;
-            let col = parse_hex_color(hex).unwrap_or(Color::WHITE);
-            let selected = state.config.appearance.accent.eq_ignore_ascii_case(hex);
-            let hov = state.hovered_action == Some(HitAction::SelectAccentSwatch(i));
-            if selected || hov {
-                fill_circle(
-                    &mut pm,
-                    cx,
-                    cy,
-                    9.2,
-                    with_alpha(
-                        Color::WHITE,
-                        if selected { 0.85 * alpha } else { 0.35 * alpha },
-                    ),
-                    scale,
-                    clip,
-                );
-            }
-            fill_circle(&mut pm, cx, cy, 7.2, with_alpha(col, alpha), scale, clip);
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(cx - 10.0, y, 20.0, sw_row_h),
-                    action: HitAction::SelectAccentSwatch(i),
-                });
-            }
-        }
-        y += sw_row_h + 5.0;
-
-        // Custom Accent Tint (Hue) slider
-        let sl_h = 22.0;
-        let sl_x = inner_x + 62.0;
-        let sl_w = inner_w - 62.0 - 44.0;
-        self.text
-            .draw_text_centered_y(&mut pm, "Tint", inner_x, y, sl_h, scale, &sec_hdr, clip);
-        let hue_hl = matches!(
-            state.hovered_action,
-            Some(HitAction::AccentHueSlider { .. })
-        ) || matches!(state.drag_target, Some(DragTarget::AccentHue { .. }));
-        draw_hue_bar(
-            &mut pm,
-            sl_x,
-            y + sl_h * 0.5,
-            sl_w,
-            5.5,
-            state.accent_hue,
-            hue_hl,
-            alpha,
-            scale,
-            clip,
-        );
-        // Active accent hex chip
-        fill_rounded_rect(
-            &mut pm,
-            inner_x + inner_w - 34.0,
-            y + 5.0,
-            34.0,
-            12.0,
-            6.0,
-            with_alpha(accent, alpha),
-            scale,
-            clip,
-        );
-        if interactive {
-            state.hit_regions.push(HitRegion {
-                rect: RectF::new(sl_x - 4.0, y, sl_w + 8.0, sl_h),
-                action: HitAction::AccentHueSlider { x: sl_x, w: sl_w },
-            });
-        }
-        y += sl_h + 4.0;
-
-        // Surface Opacity slider
-        self.text
-            .draw_text_centered_y(&mut pm, "Opacity", inner_x, y, sl_h, scale, &sec_hdr, clip);
-        let op_hl = matches!(
-            state.hovered_action,
-            Some(HitAction::BgOpacitySlider { .. })
-        ) || matches!(state.drag_target, Some(DragTarget::BgOpacity { .. }));
-        let op_norm = ((state.bg_opacity - 0.45) / 0.55).clamp(0.0, 1.0);
-        draw_slider(
-            &mut pm,
-            sl_x,
-            y + sl_h * 0.5,
-            sl_w,
-            5.5,
-            op_norm,
-            accent,
-            track_bg,
-            op_hl,
-            alpha,
-            scale,
-            clip,
-        );
-        let op_txt = format!("{}%", (state.bg_opacity * 100.0).round() as u8);
-        let op_style = TextStyle::medium(&font, 10.5, primary);
-        let ow = self.text.measure_width(&op_txt, &op_style);
-        self.text.draw_text_centered_y(
-            &mut pm,
-            &op_txt,
-            inner_x + inner_w - ow,
-            y,
-            sl_h,
-            scale,
-            &op_style,
-            clip,
-        );
-        if interactive {
-            state.hit_regions.push(HitRegion {
-                rect: RectF::new(sl_x - 4.0, y, sl_w + 8.0, sl_h),
-                action: HitAction::BgOpacitySlider { x: sl_x, w: sl_w },
-            });
-        }
-        y += sl_h + 6.0;
-
-        // 3. Animation Feel row
-        let anim_h = 22.0;
-        self.text
-            .draw_text_centered_y(&mut pm, "Motion", inner_x, y, anim_h, scale, &sec_hdr, clip);
-        let anims = [
-            (AnimationPreset::Snappy, "Snappy"),
-            (AnimationPreset::Smooth, "Smooth"),
-            (AnimationPreset::Bouncy, "Bouncy"),
-        ];
-        let a_gap = 6.0;
-        let a_w = (inner_w - 62.0 - a_gap * 2.0) / 3.0;
-        for (i, (preset, label)) in anims.iter().enumerate() {
-            let ax = inner_x + 62.0 + i as f32 * (a_w + a_gap);
-            let active = state.config.animation.preset == *preset;
-            let hov = state.hovered_action == Some(HitAction::SetAnimPreset(*preset));
-            let bg = if active {
-                with_alpha(accent, 0.22 * alpha)
-            } else if hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(&mut pm, ax, y, a_w, anim_h, 6.5, bg, scale, clip);
-            let s = TextStyle::medium(&font, 10.5, if active { primary } else { secondary });
-            let lw = self.text.measure_width(label, &s);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                label,
-                ax + (a_w - lw) * 0.5,
-                y,
-                anim_h,
-                scale,
-                &s,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(ax, y, a_w, anim_h),
-                    action: HitAction::SetAnimPreset(*preset),
-                });
-            }
-        }
-        y += anim_h + 6.0;
-
-        // 3b. Monitor Selector + Companion Eyes toggle row
-        let mon_h = 22.0;
-        self.text
-            .draw_text_centered_y(&mut pm, "Monitor", inner_x, y, mon_h, scale, &sec_hdr, clip);
-        let eyes_w = 56.0;
-        let eyes_x = inner_x + inner_w - eyes_w;
-        let eyes_on = state.config.companion.enabled;
-        let eyes_hov = state.hovered_action == Some(HitAction::ToggleCompanion);
-        let eyes_bg = if eyes_on {
-            with_alpha(accent, 0.20 * alpha)
-        } else if eyes_hov {
-            with_alpha(Color::WHITE, 0.14 * alpha)
-        } else {
-            elevated
-        };
-        fill_rounded_rect(&mut pm, eyes_x, y, eyes_w, mon_h, 6.5, eyes_bg, scale, clip);
-        let eyes_lbl = if eyes_on { "Eyes: On" } else { "Eyes: Off" };
-        let eyes_st = TextStyle::regular(&font, 10.0, if eyes_on { primary } else { secondary });
-        let elw = self.text.measure_width(eyes_lbl, &eyes_st);
-        self.text.draw_text_centered_y(
-            &mut pm,
-            eyes_lbl,
-            eyes_x + (eyes_w - elw) * 0.5,
-            y,
-            mon_h,
-            scale,
-            &eyes_st,
-            clip,
-        );
-        if interactive {
-            state.hit_regions.push(HitRegion {
-                rect: RectF::new(eyes_x, y, eyes_w, mon_h),
-                action: HitAction::ToggleCompanion,
-            });
-        }
-
-        let mon_area_x = inner_x + 62.0;
-        let mon_area_w = (eyes_x - mon_area_x - 6.0).max(60.0);
-        let shown_outputs = state.available_outputs.len().min(3);
-        let pill_count = 1 + shown_outputs;
-        let m_gap = 5.0;
-        let m_w = (mon_area_w - m_gap * (pill_count - 1) as f32) / pill_count as f32;
-        let cur_out = state.config.geometry.output.trim();
-
-        for i in 0..pill_count {
-            let mx = mon_area_x + i as f32 * (m_w + m_gap);
-            let (label, action, active) = if i == 0 {
-                ("Auto", HitAction::SelectOutput(None), cur_out.is_empty())
-            } else {
-                let idx = i - 1;
-                let name = state.available_outputs[idx].name.as_str();
-                (name, HitAction::SelectOutput(Some(idx)), cur_out == name)
-            };
-            let hov = state.hovered_action == Some(action);
-            let bg = if active {
-                with_alpha(accent, 0.22 * alpha)
-            } else if hov {
-                with_alpha(Color::WHITE, 0.14 * alpha)
-            } else {
-                elevated
-            };
-            fill_rounded_rect(&mut pm, mx, y, m_w, mon_h, 6.5, bg, scale, clip);
-            let st = TextStyle::regular(&font, 10.0, if active { primary } else { secondary })
-                .with_max_width((m_w - 6.0).max(16.0));
-            let lw = self.text.measure_width(label, &st).min(m_w - 6.0);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                label,
-                mx + (m_w - lw) * 0.5,
-                y,
-                mon_h,
-                scale,
-                &st,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(mx, y, m_w, mon_h),
-                    action,
-                });
-            }
-        }
-        y += mon_h + 7.0;
-
-        // 4. Direct Wallpaper Picker Card
-        let wp_card_h = 90.0;
-        fill_rounded_rect(
-            &mut pm, inner_x, y, inner_w, wp_card_h, 10.0, elevated, scale, clip,
-        );
-
-        draw_icon_wallpaper(
-            &mut pm,
-            inner_x + 15.0,
-            y + 14.0,
-            12.5,
-            primary,
-            scale,
-            clip,
-        );
-        let wp_title = if state.wallpaper_status.is_empty() {
-            "Wallpaper".to_string()
-        } else {
-            format!("Wallpaper  ·  {}", state.wallpaper_status)
-        };
-        let wt_style = TextStyle::semibold(&font, 11.0, primary).with_max_width(inner_w - 135.0);
-        self.text.draw_text(
-            &mut pm,
-            &wp_title,
-            inner_x + 28.0,
-            y + 7.5,
-            scale,
-            &wt_style,
-            clip,
-        );
-
-        // Prev / Next / Browse buttons on top-right of wallpaper card
-        let browse_w = 54.0;
-        let nav_w = 22.0;
-        let browse_x = inner_x + inner_w - browse_w - 8.0;
-        let next_x = browse_x - nav_w - 4.0;
-        let prev_x = next_x - nav_w - 4.0;
-        let ctrl_y = y + 5.0;
-        let ctrl_h = 18.0;
-
-        for (bx, bw, lbl, act) in [
-            (prev_x, nav_w, "<", HitAction::WallpaperPrev),
-            (next_x, nav_w, ">", HitAction::WallpaperNext),
-            (browse_x, browse_w, "Browse", HitAction::WallpaperBrowse),
-        ] {
-            let hov = state.hovered_action == Some(act);
-            fill_rounded_rect(
-                &mut pm,
-                bx,
-                ctrl_y,
-                bw,
-                ctrl_h,
-                5.5,
-                if hov {
-                    with_alpha(accent, 0.24 * alpha)
-                } else {
-                    with_alpha(Color::WHITE, 0.08 * alpha)
-                },
-                scale,
-                clip,
-            );
-            let bs = TextStyle::medium(&font, 10.0, primary);
-            let lw = self.text.measure_width(lbl, &bs);
-            self.text.draw_text_centered_y(
-                &mut pm,
-                lbl,
-                bx + (bw - lw) * 0.5,
-                ctrl_y,
-                ctrl_h,
-                scale,
-                &bs,
-                clip,
-            );
-            if interactive {
-                state.hit_regions.push(HitRegion {
-                    rect: RectF::new(bx, ctrl_y, bw, ctrl_h),
-                    action: act,
-                });
-            }
-        }
-
-        // Selectable list of wallpapers (3 per page)
-        let list_y = y + 27.0;
-        if state.wallpapers.is_empty() {
-            let empty_msg = format!(
-                "No images in {} — click Browse",
-                shorten_home(&state.wallpaper_dir)
-            );
-            let es = TextStyle::regular(&font, 10.5, secondary).with_max_width(inner_w - 20.0);
-            self.text.draw_text(
-                &mut pm,
-                &empty_msg,
-                inner_x + 10.0,
-                list_y + 18.0,
-                scale,
-                &es,
-                clip,
-            );
-        } else {
-            let page_start =
-                (state.wallpaper_page * 3).min(state.wallpapers.len().saturating_sub(1));
-            let slice_end = (page_start + 3).min(state.wallpapers.len());
-            let mut ry = list_y;
-            let item_h = 18.5;
-            for (offset, path) in state.wallpapers[page_start..slice_end].iter().enumerate() {
-                let global_idx = page_start + offset;
-                let path_str = path.to_string_lossy();
-                let is_cur = state.config.wallpaper.current == path_str;
-                let hov = state.hovered_action == Some(HitAction::WallpaperSelect(global_idx));
-                let bg = if is_cur {
-                    with_alpha(accent, 0.18 * alpha)
-                } else if hov {
-                    with_alpha(Color::WHITE, 0.10 * alpha)
-                } else {
-                    Color::TRANSPARENT
-                };
-                if bg.alpha() > 0.002 {
-                    fill_rounded_rect(
-                        &mut pm,
-                        inner_x + 6.0,
-                        ry,
-                        inner_w - 12.0,
-                        item_h,
-                        5.5,
-                        bg,
-                        scale,
-                        clip,
-                    );
-                }
-                let fname = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path_str.to_string());
-                let fs = TextStyle::regular(&font, 10.5, if is_cur { primary } else { secondary })
-                    .with_max_width(inner_w - 42.0);
-                self.text.draw_text_centered_y(
-                    &mut pm,
-                    &fname,
-                    inner_x + 12.0,
-                    ry,
-                    item_h,
-                    scale,
-                    &fs,
-                    clip,
-                );
-                if is_cur {
-                    fill_circle(
-                        &mut pm,
-                        inner_x + inner_w - 16.0,
-                        ry + item_h * 0.5,
-                        3.0,
-                        with_alpha(accent, alpha),
-                        scale,
-                        clip,
-                    );
-                }
+            let col = meter_load_color(pct, state.colors.accent);
+            if let Some(b) = draw_crab_arm(&mut pm, &arm, col, shell, alpha, scale) {
+                let rect = RectF::new(b.x0, b.y0.max(0.0), b.width(), b.height());
+                state.appendage_rects.push(rect);
                 if interactive {
                     state.hit_regions.push(HitRegion {
-                        rect: RectF::new(inner_x + 6.0, ry, inner_w - 12.0, item_h),
-                        action: HitAction::WallpaperSelect(global_idx),
+                        rect,
+                        action: HitAction::TelemetryBar { is_cpu },
                     });
                 }
-                ry += item_h + 2.0;
             }
         }
+    }
+
+    /// Hub (Concept A + C): composite the Slint layer (cards, pages, arms, legs) over the
+    /// crab shell. Returns the standing-eyes anchor in the header.
+    fn render_hub(
+        &mut self,
+        state: &mut NotchState,
+        geom: &NotchGeometry,
+        alpha: f32,
+        scale: f32,
+        shell_clip: Option<&Mask>,
+    ) -> Option<EyeAnchor> {
+        let anchor = state.config.companion.enabled.then_some(EyeAnchor {
+            cx: geom.center_x,
+            socket_y: 52.0,
+            eye_scale: 1.45,
+            curious_floor: 0.0,
+            flip: 1.0,
+        });
+        let body_w = state.hub_body_width();
+        let body_h = state.hub_body_height();
+        let body_x = geom.center_x - body_w * 0.5;
+        // Arms + pills and legs + tabs live outside the shell (only while mostly open).
+        let limbs = [
+            RectF::new(body_x - 72.0, 44.0, 76.0, 286.0),
+            RectF::new(body_x + body_w - 4.0, 44.0, 76.0, 286.0),
+            RectF::new(
+                body_x + body_w * 0.24 - 70.0,
+                body_h - 16.0,
+                body_w * 0.52 + 140.0,
+                (state.canvas_height as f32 - body_h + 16.0).max(0.0),
+            ),
+        ];
+        let limbs_on = alpha > 0.5;
+        // Clip: the shell (so cards never stick out while it shrinks) + the limb areas.
+        let clip = shell_clip.map(|m| {
+            let mut m = m.clone();
+            if limbs_on {
+                for r in &limbs {
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
+                        let path = tiny_skia::PathBuilder::from_rect(rect);
+                        m.fill_path(
+                            &path,
+                            tiny_skia::FillRule::Winding,
+                            false,
+                            tiny_skia::Transform::from_scale(scale, scale),
+                        );
+                    }
+                }
+            }
+            m
+        });
+        if let Some(hub) = self.hub.as_mut() {
+            hub.resize(state.canvas_width, state.canvas_height, scale);
+            hub.sync(state, &self.hub_inputs, (body_x, body_w, body_h), alpha);
+            hub.render();
+            if let Some(layer) = hub.layer() {
+                self.pixmap.draw_pixmap(
+                    0,
+                    0,
+                    layer.as_ref(),
+                    &PixmapPaint {
+                        opacity: 1.0,
+                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                        quality: tiny_skia::FilterQuality::Nearest,
+                    },
+                    tiny_skia::Transform::identity(),
+                    clip.as_ref(),
+                );
+            }
+            state.hub_animating = hub.animating();
+        }
+        if limbs_on {
+            state.appendage_rects.extend(limbs);
+        }
+        anchor
     }
 
     /// Render the interactive D-Bus Notification morph card (preserving persistent top-center cat eyes).
@@ -3321,8 +1078,9 @@ impl Renderer {
         let eye_anchor = if state.config.companion.enabled {
             Some(EyeAnchor {
                 cx: geom.center_x,
-                cy: 15.0 + slide_y * 0.35,
-                eye_scale: 0.96,
+                socket_y: 24.0 + slide_y * 0.35,
+                eye_scale: 0.92,
+                flip: 1.0,
                 curious_floor: if state.active_notification.is_some() {
                     0.45
                 } else {
@@ -3491,9 +1249,10 @@ impl Renderer {
         let eye_anchor = if state.config.companion.enabled {
             Some(EyeAnchor {
                 cx: geom.center_x,
-                cy: 13.5 + slide_y * 0.35,
-                eye_scale: 0.82,
+                socket_y: geom.height - 0.5,
+                eye_scale: 0.9,
                 curious_floor: 0.0,
+                flip: 0.0,
             })
         } else {
             None
@@ -3507,11 +1266,8 @@ impl Renderer {
         let pad_x = 18.0;
         let inner_x = geom.left() + pad_x;
         let inner_w = (geom.width - pad_x * 2.0).max(80.0);
-        let osd_top = if state.config.companion.enabled {
-            18.0
-        } else {
-            0.0
-        };
+        // Crab eyes hang *below* the OSD pill, so the pill keeps its full height.
+        let osd_top = 0.0;
         let osd_band_h = (geom.height - osd_top).max(24.0);
         let cy = osd_top + osd_band_h * 0.5 + slide_y;
         let font = state.config.appearance.font_family.clone();
@@ -3674,15 +1430,6 @@ impl Renderer {
     }
 }
 
-fn shorten_home(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        if let Some(rest) = path.strip_prefix(&home) {
-            return format!("~{rest}");
-        }
-    }
-    path.to_string()
-}
-
 fn resolve_shell_glow(state: &NotchState) -> Option<(Color, f32)> {
     let notif_a = state.springs.notif_opacity.unit_clamped();
     if notif_a > 0.05 {
@@ -3709,79 +1456,6 @@ fn resolve_shell_glow(state: &NotchState) -> Option<(Color, f32)> {
     None
 }
 
-/// Draw a restrained monochrome pill button with a centered label.
-#[allow(clippy::too_many_arguments)]
-fn draw_pill_button(
-    text: &mut TextRenderer,
-    pm: &mut PixmapMut<'_>,
-    font: &str,
-    rect: RectF,
-    label: &str,
-    font_size: f32,
-    hovered: bool,
-    active: bool,
-    text_primary: Color,
-    text_secondary: Color,
-    accent: Color,
-    alpha: f32,
-    scale: f32,
-    clip: Option<&Mask>,
-) {
-    let bg = if active {
-        with_alpha(accent, 0.18 * alpha)
-    } else if hovered {
-        with_alpha(Color::WHITE, 0.14 * alpha)
-    } else {
-        with_alpha(Color::WHITE, 0.06 * alpha)
-    };
-    let radius = rect.h * 0.5;
-    fill_rounded_rect(pm, rect.x, rect.y, rect.w, rect.h, radius, bg, scale, clip);
-    if active {
-        stroke_rounded_rect(
-            pm,
-            rect.x + 0.5,
-            rect.y + 0.5,
-            rect.w - 1.0,
-            rect.h - 1.0,
-            radius - 0.5,
-            0.8,
-            with_alpha(accent, 0.3 * alpha),
-            scale,
-            clip,
-        );
-    }
-    let col = if active || hovered {
-        with_alpha(text_primary, alpha)
-    } else {
-        with_alpha(text_secondary, alpha)
-    };
-    if label == "‹" || label == "›" {
-        draw_icon_chevron(
-            pm,
-            rect.x + rect.w * 0.5,
-            rect.y + rect.h * 0.5,
-            font_size * 0.62,
-            label == "‹",
-            col,
-            scale,
-            clip,
-        );
-        return;
-    }
-    let style = TextStyle::regular(font, font_size, col);
-    let w = text.measure_width(label, &style);
-    text.draw_text_centered_y(
-        pm,
-        label,
-        rect.x + (rect.w - w) * 0.5,
-        rect.y,
-        rect.h,
-        scale,
-        &style,
-        clip,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3790,7 +1464,7 @@ mod tests {
         ExternalDisplayState, MediaState, NetworkState, NotificationItem, TelemetrySnapshot,
         WifiNetwork, WorkspaceInfo,
     };
-    use crate::state::{InternalBacklightState, KbdBacklightState};
+    use crate::state::{HubTab, InternalBacklightState, KbdBacklightState};
     use std::path::PathBuf;
 
     #[test]
@@ -3838,6 +1512,7 @@ mod tests {
             playing: false,
             position_us: 45_000_000,
             length_us: 240_000_000,
+            ..MediaState::default()
         };
         state.network = NetworkState {
             nmcli_available: true,
@@ -4031,13 +1706,27 @@ mod tests {
                 .current_geometry()
                 .logical_paint_bounds()
                 .clamp(bw, bh);
+            // Hanging crab eyes & arms are legitimately painted below the shell; they are
+            // tracked as appendage rects (merged into damage + input regions).
+            let appendages: Vec<IntRect> = state
+                .appendage_rects
+                .iter()
+                .map(|r| {
+                    IntRect::new(
+                        r.x.floor() as i32 - 3,
+                        r.y.floor() as i32 - 3,
+                        r.w.ceil() as i32 + 6,
+                        r.h.ceil() as i32 + 6,
+                    )
+                })
+                .collect();
             let pix = renderer.pixmap.data();
             for y in 0..bh {
                 for x in 0..bw {
-                    let inside = x >= bounds.x
-                        && x < bounds.x + bounds.width
-                        && y >= bounds.y
-                        && y < bounds.y + bounds.height;
+                    let in_rect = |b: &IntRect| {
+                        x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+                    };
+                    let inside = in_rect(&bounds) || appendages.iter().any(in_rect);
                     if !inside {
                         let idx = ((y * bw + x) * 4) as usize;
                         assert_eq!(
@@ -4077,6 +1766,7 @@ mod tests {
             tooltip: "Discord".into(),
             status: "Active".into(),
             item_is_menu: false,
+            menu_path: String::new(),
             icon: None,
         });
         state.available_outputs = vec![
@@ -4138,18 +1828,9 @@ mod tests {
             .hit_regions
             .iter()
             .any(|h| h.action == HitAction::PokeCompanion));
-        assert!(state
-            .hit_regions
-            .iter()
-            .any(|h| h.action == HitAction::SelectOutput(None)));
-        assert!(state
-            .hit_regions
-            .iter()
-            .any(|h| h.action == HitAction::SelectOutput(Some(1))));
-        assert!(state
-            .hit_regions
-            .iter()
-            .any(|h| h.action == HitAction::ToggleCompanion));
+        // Hub controls themselves are Slint widgets now: the arms/legs areas must be
+        // registered as appendages so they are clickable outside the shell.
+        assert!(state.appendage_rects.len() >= 3);
 
         // Verify Notification mode renders persistent top-center cat eyes cleanly above card content
         state.set_mode(NotchMode::Idle);
@@ -4209,6 +1890,7 @@ mod tests {
                 tooltip: format!("App {i}"),
                 status: "Active".into(),
                 item_is_menu: false,
+                menu_path: String::new(),
                 icon: None,
             })
             .collect();
@@ -4409,5 +2091,268 @@ mod tests {
         img_hub
             .save_png(format!("{out_dir}/barcrab_v6_dodge_right_hub.png"))
             .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn export_v018_previews() {
+        use crate::event::TrayIconRgba;
+        use crate::launcher::desktop::{DesktopAction, DesktopEntry};
+        use crate::launcher::{LauncherTab, PowerAction};
+        use crate::state::{AlbumArt, CaffeineState, TimerKind, TimerState};
+        use std::time::{Duration, Instant};
+        use tiny_skia::{PixmapPaint, Transform};
+
+        let out_dir = std::env::var("BARCRAB_PREVIEW_DIR").unwrap_or_else(|_| "/tmp".into());
+        let scale = 2i32;
+        let screen_w = 1280u32;
+
+        let mut state = NotchState::new(Config::default());
+        state.set_output_width(screen_w, true);
+        state.clock_text = "22:48".into();
+        state.date_text = "Pzt 30 Kas".into();
+        state.telemetry.cpu_percent = 63.0;
+        state.telemetry.ram_percent = 41.0;
+        state.telemetry.ram_used_gib = 6.6;
+        state.telemetry.ram_total_gib = 16.0;
+        state.sync_telemetry_springs();
+        state.workspaces = (1..=4)
+            .map(|i| WorkspaceInfo {
+                id: i,
+                label: i.to_string(),
+                output: None,
+                active: i == 1,
+                occupied: i <= 2,
+                urgent: false,
+            })
+            .collect();
+        let app = |name: &str, generic: &str, actions: Vec<DesktopAction>| DesktopEntry {
+            id: format!("{}.desktop", name.to_lowercase().replace(' ', "-")),
+            name: name.into(),
+            generic_name: generic.into(),
+            comment: String::new(),
+            keywords: String::new(),
+            exec: name.to_lowercase(),
+            icon: String::new(),
+            terminal: false,
+            path: PathBuf::from("/x"),
+            actions,
+        };
+        state.launcher.apps = vec![
+            app(
+                "Firefox",
+                "Web tarayıcı",
+                vec![DesktopAction {
+                    name: "Yeni özel pencere".into(),
+                    exec: "firefox --private-window".into(),
+                }],
+            ),
+            app("GNOME Firmware", "Aygıt yazılımı güncelleyici", vec![]),
+            app("Firewall Yapılandırması", "Sistem", vec![]),
+            app("File Roller", "Arşiv yöneticisi", vec![]),
+            app("Kitty", "Terminal", vec![]),
+        ];
+        state.launcher.apps_loaded = true;
+        for t in [
+            "git push origin main",
+            "barcrab ctl dodge toggle",
+            "bcd28a63914480f5802314d0163e6e95b663",
+            "https://github.com/mustafabayramguven/BarCrab",
+        ] {
+            state.clipboard.push(t.into());
+        }
+        // Synthetic warm album cover (no copyrighted art)
+        let mut px = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let sun = ((x as f32 - 24.0).powi(2) + (y as f32 - 22.0).powi(2)).sqrt() < 15.0;
+                let hill = y as f32 > 44.0 - 8.0 * ((x as f32) / 64.0 * 3.1).sin();
+                let c = if hill {
+                    [122u8, 59, 29]
+                } else if sun {
+                    [242, 193, 78]
+                } else {
+                    [217, 130, 43]
+                };
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let art = TrayIconRgba {
+            width: 64,
+            height: 64,
+            pixels: px,
+        };
+
+        let mut renderer = Renderer::new(state.canvas_width, state.canvas_height);
+        let settle = |state: &mut NotchState| {
+            for _ in 0..300 {
+                if !state.tick_animations(1.0 / 60.0) {
+                    break;
+                }
+            }
+        };
+        let shot = |renderer: &mut Renderer, state: &mut NotchState, h: u32, name: &str| {
+            // Some springs (claw rail) take their target from layout during
+            // render, so render once, let them settle, then capture.
+            renderer.render(state, scale);
+            for _ in 0..300 {
+                if !state.tick_animations(1.0 / 60.0) {
+                    break;
+                }
+            }
+            renderer.render(state, scale);
+            let mut desktop = Pixmap::new(screen_w * scale as u32, h * scale as u32).unwrap();
+            desktop.fill(Color::from_rgba8(36, 39, 46, 255));
+            let margin = state.surface_left_margin();
+            desktop.draw_pixmap(
+                margin * scale,
+                0,
+                renderer.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            desktop
+                .save_png(format!("{out_dir}/barcrab_v018_{name}.png"))
+                .unwrap();
+        };
+
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "1_idle");
+
+        state.dnd = true;
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "2_dnd");
+        state.dnd = false;
+
+        state.media = crate::event::MediaState {
+            active: true,
+            title: "Gece Treni".into(),
+            artist: "Kumsal Yankı".into(),
+            playing: true,
+            position_us: 102_000_000,
+            length_us: 245_000_000,
+            ..crate::event::MediaState::default()
+        };
+        state.album_art = Some(AlbumArt {
+            url: "file:///x".into(),
+            image: art,
+            dominant: Color::from_rgba8(217, 130, 43, 255),
+        });
+        state.springs.media_progress.snap(state.media.progress());
+        state.timer = Some(TimerState {
+            kind: TimerKind::Focus,
+            started: Instant::now() - Duration::from_secs(47),
+            total: Duration::from_secs(25 * 60),
+        });
+        state.caffeine = Some(CaffeineState {
+            since: Instant::now(),
+            until: Some(Instant::now() + Duration::from_secs(118 * 60)),
+        });
+        state.springs.eye_alert.set_target(1.0);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 90, "3_playing_timer_caffeine");
+
+        state.set_mode(NotchMode::ExpandedHub);
+        state.set_hub_tab(HubTab::Controls);
+        state.seek_preview = Some(0.42);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4_hub_media");
+
+        // Hub pages (Slint)
+        state.network = crate::event::NetworkState {
+            nmcli_available: true,
+            wifi_enabled: true,
+            bluetooth_enabled: true,
+            connected: true,
+            is_wifi: true,
+            active_name: "Yurt-5G".into(),
+            device: "wlan0".into(),
+            ip_addr: "10.0.4.27".into(),
+            signal: 78,
+            wifi_networks: [
+                ("Yurt-5G", 78, true, true),
+                ("Kampus", 64, true, false),
+                ("Misafir", 41, false, false),
+                ("Kat3_Ortak", 22, true, false),
+            ]
+            .iter()
+            .map(|(s, g, sec, u)| crate::event::WifiNetwork {
+                ssid: (*s).into(),
+                signal: *g,
+                secured: *sec,
+                in_use: *u,
+            })
+            .collect(),
+        };
+        state.set_hub_tab(HubTab::Network);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4b_hub_network");
+        state.set_hub_tab(HubTab::Calendar);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4c_hub_calendar");
+        for (i, (app, sum)) in [
+            ("Telegram", "Ahmet: akşam çıkıyor muyuz?"),
+            ("Pomodoro", "Odak bitti, 5 dk mola"),
+            ("Firefox", "İndirme tamamlandı"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            state.push_notification(crate::event::NotificationItem {
+                id: 900 + i as u32,
+                app_name: (*app).into(),
+                summary: (*sum).into(),
+                body: "Detaylar için tıklayın".into(),
+                urgency: crate::event::NotificationUrgency::Normal,
+                timeout_ms: Some(1),
+                has_default_action: false,
+            });
+        }
+        state.set_mode(NotchMode::ExpandedHub);
+        state.set_hub_tab(HubTab::Alerts);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4d_hub_alerts");
+        state.set_hub_tab(HubTab::Settings);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 470, "4e_hub_settings");
+        state.set_hub_tab(HubTab::Controls);
+        state.seek_preview = None;
+        state.springs.eye_alert.set_target(0.0);
+
+        state.launcher.open(LauncherTab::Apps);
+        state.launcher.push_text("fir");
+        state.launcher.refresh(&state.clipboard);
+        state.set_mode(NotchMode::Launcher);
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "5_spotlight_apps");
+
+        state.launcher.clear_query();
+        state.launcher.push_text("= 12 * 7 + 3");
+        state.launcher.push_calc_history("sqrt(2)", "1.414213562");
+        state.launcher.push_calc_history("2 ^ 10", "1024");
+        state.launcher.refresh(&state.clipboard);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "6_spotlight_calc");
+
+        state.launcher.set_tab(LauncherTab::Power);
+        state.launcher.refresh(&state.clipboard);
+        state.launcher.select(4);
+        let _ = state.launcher.press_power(PowerAction::Shutdown);
+        state.springs.eye_worried.set_target(1.0);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "7_spotlight_power");
+        state.springs.eye_worried.set_target(0.0);
+
+        state.launcher.set_tab(LauncherTab::Clipboard);
+        state.launcher.refresh(&state.clipboard);
+        state.launcher.select(1);
+        state.sync_spring_targets();
+        settle(&mut state);
+        shot(&mut renderer, &mut state, 480, "8_spotlight_clipboard");
     }
 }

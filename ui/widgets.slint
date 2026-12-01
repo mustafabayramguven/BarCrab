@@ -1,0 +1,311 @@
+// BarCrab Hub widgets — Concept "A + C" (bento cards inside a crab shell).
+// Monochrome obsidian palette; colours are driven from Rust through `Theme`.
+
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-Medium.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
+
+export global Theme {
+    in property <color> bg: #0b0b0d;
+    in property <color> tile: #17181c;
+    in property <color> tile-2: #1c1d22;
+    in property <color> well: #26272d;
+    in property <color> line: #24252b;
+    in property <color> text: #ececf0;
+    in property <color> dim: #9a9aa3;
+    in property <color> mute: #8b8b93;
+    in property <color> accent: #f0f0f3;
+    in property <color> ink: #0b0b0d;
+    in property <color> limb: #3a3b42;
+    in property <color> claw: #e8e8ec;
+    out property <string> font: "Inter";
+}
+
+// 16×16 stroke icons (same paths as the concept boards)
+export global Icons {
+    out property <string> wifi: "M2 6.5Q8 1.5 14 6.5M4.3 9Q8 6 11.7 9M6.6 11.4Q8 10.4 9.4 11.4";
+    out property <string> bluetooth: "M5 5L11 11L8 13.5V2.5L11 5L5 11";
+    out property <string> moon: "M12.5 10A5 5 0 1 1 6 3.5A4 4 0 0 0 12.5 10Z";
+    out property <string> cup: "M3 6H11V10A3 3 0 0 1 8 13H6A3 3 0 0 1 3 10ZM11 7H12.5A1.5 1.5 0 0 1 12.5 10H11";
+    out property <string> speaker: "M2.5 6H5L8.5 3V13L5 10H2.5ZM11 5.5Q12.8 8 11 10.5";
+    out property <string> speaker-off: "M2.5 6H5L8.5 3V13L5 10H2.5ZM11 6L14 10M14 6L11 10";
+    out property <string> sun: "M10.8 8A2.8 2.8 0 1 1 5.2 8A2.8 2.8 0 1 1 10.8 8ZM8 1.5V3M8 13V14.5M1.5 8H3M13 8H14.5M3.4 3.4L4.5 4.5M11.5 11.5L12.6 12.6M3.4 12.6L4.5 11.5M11.5 4.5L12.6 3.4";
+    out property <string> bell: "M4 11V7A4 4 0 0 1 12 7V11L13 12.5H3ZM6.5 14H9.5";
+    out property <string> gear: "M2.5 5H4M7 5H13.5M2.5 11H9M12 11H13.5M7 5A1.5 1.5 0 1 1 4 5A1.5 1.5 0 1 1 7 5ZM12 11A1.5 1.5 0 1 1 9 11A1.5 1.5 0 1 1 12 11Z";
+    out property <string> timer: "M13 9A5 5 0 1 1 3 9A5 5 0 1 1 13 9ZM8 9V6.5M6.5 2H9.5";
+    out property <string> clipboard: "M5.5 3H4.5Q3 3 3 4.5V12.5Q3 14 4.5 14H11.5Q13 14 13 12.5V4.5Q13 3 11.5 3H10.5M6 2H10V4.5H6Z";
+    out property <string> power: "M8 2V7.5M4.6 4.5A5 5 0 1 0 11.4 4.5";
+    out property <string> mic: "M8 2Q10 2 10 4V8Q10 10 8 10Q6 10 6 8V4Q6 2 8 2ZM4 7.5Q4 11.5 8 11.5Q12 11.5 12 7.5M8 11.5V14";
+    out property <string> mic-off: "M8 2Q10 2 10 4V8Q10 10 8 10Q6 10 6 8V4Q6 2 8 2ZM4 7.5Q4 11.5 8 11.5Q12 11.5 12 7.5M8 11.5V14M3 3L13 13";
+    out property <string> headphones: "M3 10V8A5 5 0 0 1 13 8V10M3 10H5V13.5H3ZM11 10H13V13.5H11Z";
+    out property <string> chevron-left: "M10 3L5 8L10 13";
+    out property <string> chevron-right: "M6 3L11 8L6 13";
+    out property <string> lock: "M4.5 7V5A3.5 3.5 0 0 1 11.5 5V7M3.5 7H12.5V14H3.5Z";
+    out property <string> check: "M3 8.5L6.5 12L13 4.5";
+    out property <string> close: "M4 4L12 12M12 4L4 12";
+    out property <string> image: "M2 3H14V13H2ZM2.5 11L6 7.5L9 10.5L11 8.5L13.5 11";
+    out property <string> refresh: "M13 8A5 5 0 1 1 11.5 4.5M13 2.5V5H10.5";
+    out property <string> calendar: "M2.5 4H13.5V13.5H2.5ZM2.5 7H13.5M5.5 2.5V5M10.5 2.5V5";
+    out property <string> globe: "M14 8A6 6 0 1 1 2 8A6 6 0 1 1 14 8ZM2 8H14M8 2Q5 8 8 14M8 2Q11 8 8 14";
+    out property <string> folder: "M2 4.5Q2 3 3.5 3H6L7.5 4.5H12.5Q14 4.5 14 6V12Q14 13.5 12.5 13.5H3.5Q2 13.5 2 12Z";
+    out property <string> eye: "M1.5 8Q8 1.5 14.5 8Q8 14.5 1.5 8ZM10 8A2 2 0 1 1 6 8A2 2 0 1 1 10 8Z";
+    out property <string> monitor: "M2 3H14V11H2ZM6 14H10M8 11V14";
+    out property <string> keyboard: "M1.5 4.5H14.5V11.5H1.5ZM4 7H4.1M6.5 7H6.6M9 7H9.1M11.5 7H11.6M5 9.5H11";
+    // filled glyphs
+    out property <string> play: "M4.5 3L13 8L4.5 13Z";
+    out property <string> pause: "M4 3H6.8V13H4ZM9.2 3H12V13H9.2Z";
+    out property <string> prev: "M3.5 3H5V13H3.5ZM13 3.5L5.5 8L13 12.5Z";
+    out property <string> next: "M11 3H12.5V13H11ZM3 3.5L10.5 8L3 12.5Z";
+}
+
+export component Icon inherits Path {
+    in property <string> d;
+    in property <color> color: Theme.text;
+    in property <bool> filled: false;
+    in property <length> size: 16px;
+    width: size;
+    height: size;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    commands: d;
+    fill: filled ? color : transparent;
+    stroke: filled ? transparent : color;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+// Rounded card
+export component Tile inherits Rectangle {
+    in property <bool> interactive: false;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+    background: Theme.tile;
+    border-radius: 22px;
+    ta := TouchArea {
+        enabled: root.interactive;
+        clicked => { root.clicked(); }
+    }
+    @children
+}
+
+// Round quick toggle with a label underneath (Wi‑Fi, Bluetooth, …)
+export component RoundToggle inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    in property <string> icon;
+    in property <length> diameter: 46px;
+    callback clicked();
+    width: 58px;
+    height: diameter + 22px;
+    disc := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: root.diameter;
+        height: root.diameter;
+        border-radius: self.width / 2;
+        background: root.on ? Theme.accent : (ta.has-hover ? Theme.well.brighter(0.15) : Theme.well);
+        animate background { duration: 140ms; }
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            d: root.icon;
+            size: 18px;
+            color: root.on ? Theme.ink : #c9c9d0;
+        }
+    }
+    lbl := Text {
+        y: root.diameter + 6px;
+        width: root.width;
+        text: root.label;
+        font-family: Theme.font;
+        font-size: 10px;
+        color: Theme.dim;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Small square icon button with a caption (Pano, Güç, Mikrofon, Çıkış)
+export component MiniButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> on: false;
+    callback clicked();
+    border-radius: 14px;
+    background: root.on ? Theme.accent : (ta.has-hover ? Theme.well : Theme.tile-2);
+    animate background { duration: 120ms; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { d: root.icon; size: 15px; color: root.on ? Theme.ink : #c9c9d0; }
+        }
+        Text {
+            text: root.label;
+            font-family: Theme.font;
+            font-size: 9px;
+            color: root.on ? Theme.ink : Theme.dim;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Rounded text chip / segmented button
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <length> font-size: 11px;
+    callback clicked();
+    height: 26px;
+    min-width: txt.preferred-width + 22px;
+    border-radius: self.height / 2;
+    background: root.active ? Theme.accent : (ta.has-hover ? Theme.well : Theme.tile-2);
+    animate background { duration: 120ms; }
+    txt := Text {
+        text: root.text;
+        font-family: Theme.font;
+        font-size: root.font-size;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Theme.ink : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Thin horizontal slider (settings)
+export component HSlider inherits Rectangle {
+    in property <float> value;
+    in property <string> icon: "";
+    in property <string> caption: "";
+    callback changed(float);
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.tile-2;
+    clip: true;
+    fill := Rectangle {
+        x: 0;
+        width: max(parent.height, parent.width * clamp(root.value, 0, 1));
+        border-radius: parent.border-radius;
+        background: Theme.accent;
+    }
+    if root.icon != "": Icon {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        d: root.icon;
+        size: 15px;
+        color: Theme.ink;
+    }
+    Text {
+        x: parent.width - self.width - 14px;
+        y: (parent.height - self.height) / 2;
+        text: root.caption;
+        font-family: Theme.font;
+        font-size: 11px;
+        color: root.value > 0.86 ? Theme.ink : Theme.dim;
+    }
+    ta := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.changed(clamp(self.mouse-x / root.width, 0, 1));
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.changed(clamp(self.mouse-x / root.width, 0, 1));
+            }
+        }
+        // no wheel handling: these sit in scrolling pages, the wheel scrolls the page
+    }
+}
+
+// Vertical slider pill held by a crab claw (volume / brightness)
+export component VPill inherits Rectangle {
+    in property <float> value;
+    in property <string> icon;
+    in property <string> caption;
+    in property <bool> enabled: true;
+    callback changed(float);
+    callback icon-clicked();
+    border-radius: self.width / 2;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000070;
+    fill := Rectangle {
+        x: 3px;
+        width: parent.width - 6px;
+        y: parent.height - self.height - 3px;
+        height: root.enabled ? max(parent.width - 6px, (parent.height - 6px) * clamp(root.value, 0, 1)) : parent.width - 6px;
+        border-radius: self.width / 2;
+        background: root.enabled ? Theme.accent : Theme.well;
+        animate height { duration: 90ms; }
+    }
+    Text {
+        y: 14px;
+        width: parent.width;
+        text: root.caption;
+        font-family: Theme.font;
+        font-size: 11px;
+        color: root.value > 0.9 ? Theme.ink : Theme.dim;
+        horizontal-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.changed(clamp(1 - self.mouse-y / root.height, 0, 1));
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.changed(clamp(1 - self.mouse-y / root.height, 0, 1));
+            }
+        }
+        scroll-event(ev) => {
+            root.changed(clamp(root.value + (ev.delta-y > 0 ? 0.05 : -0.05), 0, 1));
+            accept
+        }
+    }
+    icon-area := Rectangle {
+        x: 0;
+        y: parent.height - parent.width;
+        width: parent.width;
+        height: parent.width;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            d: root.icon;
+            size: 17px;
+            color: root.enabled ? Theme.ink : Theme.dim;
+        }
+        TouchArea {
+            enabled: root.enabled;
+            clicked => { root.icon-clicked(); }
+        }
+    }
+}
+
+// Section label used on the pages
+export component Caption inherits Text {
+    font-family: Theme.font;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+    color: Theme.mute;
+}

@@ -498,6 +498,15 @@ async fn fetch_tray_item(conn: &Connection, bus_name: &str, object_path: &str) -
         })
         .unwrap_or(false);
     let tooltip = extract_tooltip(&props);
+    let menu_path = props
+        .get("Menu")
+        .and_then(|v| match unwrap_variant(v) {
+            Variant::ObjectPath(p) => Some(p.as_str().to_string()),
+            Variant::Str(s) => Some(s.as_str().to_string()),
+            _ => None,
+        })
+        .filter(|p| p.len() > 1)
+        .unwrap_or_default();
 
     let icon =
         extract_icon_pixmap(&props).or_else(|| load_named_icon_png(&icon_name, &icon_theme_path));
@@ -511,6 +520,7 @@ async fn fetch_tray_item(conn: &Connection, bus_name: &str, object_path: &str) -
         tooltip,
         status,
         item_is_menu,
+        menu_path,
         icon,
     })
 }
@@ -676,7 +686,7 @@ pub fn argb32_to_premul_rgba_resized(
     Some(downscale_premul_rgba(w, h, rgba, max_dim))
 }
 
-fn downscale_premul_rgba(w: u32, h: u32, pixels: Vec<u8>, max_dim: u32) -> TrayIconRgba {
+pub fn downscale_premul_rgba(w: u32, h: u32, pixels: Vec<u8>, max_dim: u32) -> TrayIconRgba {
     if w <= max_dim && h <= max_dim {
         return TrayIconRgba {
             width: w,

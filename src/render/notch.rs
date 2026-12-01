@@ -91,6 +91,8 @@ pub struct NotchGeometry {
     pub corner_radius: f32,
     /// Upper concave Bézier wing fillet size.
     pub wing_radius: f32,
+    /// Depth of the crab-shell lobes along the bottom edge (Hub); `0` = straight edge.
+    pub scallop: f32,
 }
 
 impl NotchGeometry {
@@ -124,7 +126,7 @@ impl NotchGeometry {
         let shadow_pad = 12.0;
         let x1 = (self.left() - wing - shadow_pad).floor() as i32;
         let x2 = (self.right() + wing + shadow_pad).ceil() as i32;
-        let y2 = (self.height + shadow_pad + 2.0).ceil() as i32;
+        let y2 = (self.height + self.scallop.max(0.0) + shadow_pad + 2.0).ceil() as i32;
         IntRect::new(x1, 0, (x2 - x1).max(0), y2.max(0))
     }
 
@@ -192,8 +194,8 @@ pub fn build_notch_path(geom: &NotchGeometry) -> Option<Path> {
         h,
     );
 
-    // Bottom edge
-    pb.line_to(left + r, h);
+    // Bottom edge (straight, or crab-shell lobes in the Hub)
+    scallop_edge(&mut pb, right - r, left + r, h, geom.scallop);
 
     // Bottom-left organic rounded corner
     pb.cubic_to(
@@ -254,7 +256,7 @@ pub fn build_rim_path(geom: &NotchGeometry, inset: f32) -> Option<Path> {
         right - r,
         h,
     );
-    pb.line_to(left + r, h);
+    scallop_edge(&mut pb, right - r, left + r, h, geom.scallop);
     pb.cubic_to(
         left + r * corner_ctrl,
         h,
@@ -273,6 +275,23 @@ pub fn build_rim_path(geom: &NotchGeometry, inset: f32) -> Option<Path> {
         0.0,
     );
     pb.finish()
+}
+
+/// Bottom edge from `x_from` (right) to `x_to` (left) at height `h`: a straight line, or
+/// shallow lobes hanging `depth` px below it like the rim of a crab shell.
+fn scallop_edge(pb: &mut PathBuilder, x_from: f32, x_to: f32, h: f32, depth: f32) {
+    let span = x_from - x_to;
+    if depth < 0.5 || span < 60.0 {
+        pb.line_to(x_to, h);
+        return;
+    }
+    let n = (span / 56.0).round().clamp(3.0, 15.0) as usize;
+    let step = span / n as f32;
+    for i in 0..n {
+        let a = x_from - step * i as f32;
+        let b = a - step;
+        pb.quad_to((a + b) * 0.5, h + depth * 2.0, b, h);
+    }
 }
 
 /// Paint the complete obsidian notch shell (soft outer shadow, vertical sheen fill,
@@ -431,6 +450,7 @@ mod tests {
             height: 32.0,
             corner_radius: 18.0,
             wing_radius: 14.0,
+            scallop: 0.0,
         };
         let path = build_notch_path(&compact).expect("compact path");
         let b = path.bounds();
@@ -443,6 +463,7 @@ mod tests {
             height: 228.0,
             corner_radius: 22.0,
             wing_radius: 14.0,
+            scallop: 0.0,
         };
         let path = build_notch_path(&expanded).expect("expanded path");
         let b = path.bounds();
@@ -459,6 +480,7 @@ mod tests {
             height: 32.0,
             corner_radius: 16.0,
             wing_radius: 14.0,
+            scallop: 0.0,
         };
         let [body, wing] = geom.input_rects();
         assert_eq!(body.x, 200);
