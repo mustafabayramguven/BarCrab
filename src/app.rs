@@ -6,6 +6,9 @@
 //! - Accurate `wl_surface.damage_buffer` submission
 //! - On-demand CPU/RAM telemetry sampled ONLY while `ExpandedHub` is open
 
+#[path = "app_wallpaper.rs"]
+mod app_wallpaper;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -81,6 +84,14 @@ use crate::wallpaper::WallpaperManager;
 
 /// Entrypoint launching the Wayland layer-shell application and `calloop` event loop.
 pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
+    // Large buffers (album art, wallpaper frames) always get their own mmap and go back to
+    // the kernel on free. Without this glibc raises the threshold after the first big free
+    // and keeps freed frames resident in a thread arena.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: plain allocator tuning call, made once before any other thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
     let conn = Connection::connect_to_env()
         .map_err(|e| format!("Failed to connect to Wayland display: {e}"))?;
     let (globals, mut event_queue) = registry_queue_init::<BarCrabApp>(&conn)
@@ -208,6 +219,10 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         target_output_rebound: config.geometry.output.trim().is_empty(),
 
         osd_timer: None,
+        tray_menu_timer: None,
+        persist_timer: None,
+        pending_tray_menu: None,
+        dodge_timer: None,
         notif_timer: None,
         hover_open_timer: None,
         hub_close_timer: None,
@@ -229,6 +244,7 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
         art_requested: String::new(),
         bound_output: String::new(),
         mirrors: Vec::new(),
+        wall: Default::default(),
         synthetic_notif_id: 0xB0C0_0000,
     };
 
@@ -250,6 +266,10 @@ pub fn run(config_path: PathBuf, config: Config) -> Result<(), String> {
     // Populate available monitor outputs and bind configured target monitor if present
     app.refresh_available_outputs();
     app.maybe_rebind_target_output();
+
+    // Built-in wallpaper engine: one background surface per monitor + optional slideshow
+    app.wall_sync_surfaces();
+    app.wall_schedule_slideshow();
 
     // Register Wayland socket into calloop
     WaylandSource::new(conn, event_queue)
@@ -408,9 +428,14 @@ struct BarCrabApp {
 
     // Managed one-shot / conditional calloop timer tokens
     osd_timer: Option<RegistrationToken>,
+    dodge_timer: Option<RegistrationToken>,
     notif_timer: Option<RegistrationToken>,
     hover_open_timer: Option<RegistrationToken>,
     hub_close_timer: Option<RegistrationToken>,
+    tray_menu_timer: Option<RegistrationToken>,
+    persist_timer: Option<RegistrationToken>,
+    /// Tray item (service, x, y) whose DBusMenu was requested and is still loading.
+    pending_tray_menu: Option<(String, f32, f32)>,
     telemetry_timer: Option<RegistrationToken>,
     companion_question_timer: Option<RegistrationToken>,
 
@@ -435,6 +460,8 @@ struct BarCrabApp {
     bound_output: String,
     /// Extra mirrored notch surfaces for `output = "all"`.
     mirrors: Vec<MirrorSurface>,
+    /// Built-in wallpaper engine (background layer surface per monitor).
+    wall: app_wallpaper::WallEngine,
     synthetic_notif_id: u32,
 }
 
@@ -774,7 +801,7 @@ impl BarCrabApp {
 
         // ZERO IDLE REDRAW: request frame callback strictly while animations are moving!
         // (Also one more frame if a mirror skipped this one because its buffer was busy.)
-        if animating || self.state.needs_animation_frame() {
+        if animating || self.state.needs_animation_frame() || self.state.hub_animating {
             wl_surface.frame(&self.qh, FrameCallbackData(wl_surface.clone()));
             self.frame_pending = true;
             self.last_frame_time = Some(now);
@@ -895,6 +922,49 @@ impl BarCrabApp {
         self.request_redraw();
     }
 
+    /// Arm (or re-arm) the auto-return of a dodged notch. The timer re-checks once per
+    /// second only while the return is paused, and is dropped as soon as nothing is pending.
+    fn schedule_dodge_return(&mut self) {
+        Self::cancel_timer(&self.loop_handle, &mut self.dodge_timer);
+        let Some(first) = self.state.dodge_return_check(Instant::now()) else {
+            return;
+        };
+        if let Ok(token) = self.loop_handle.insert_source(
+            Timer::from_duration(
+                first.clamp(Duration::from_millis(50), Duration::from_millis(250)),
+            ),
+            |_, _, app: &mut BarCrabApp| match app.state.dodge_return_check(Instant::now()) {
+                None => {
+                    app.dodge_timer = None;
+                    TimeoutAction::Drop
+                }
+                Some(d) if d.is_zero() => {
+                    app.dodge_timer = None;
+                    app.state
+                        .set_dock_pos(crate::state::BarHorizontalPos::Center);
+                    app.request_redraw();
+                    TimeoutAction::Drop
+                }
+                Some(d) => {
+                    // Countdown running: tick the hairline 4×/s; paused: re-check each second.
+                    if app
+                        .state
+                        .dodge_return_remaining(Instant::now())
+                        .unwrap_or(0.0)
+                        > 0.0
+                    {
+                        app.request_redraw();
+                        TimeoutAction::ToDuration(d.min(Duration::from_millis(250)))
+                    } else {
+                        TimeoutAction::ToDuration(d)
+                    }
+                }
+            },
+        ) {
+            self.dodge_timer = Some(token);
+        }
+    }
+
     fn schedule_osd_dismiss(&mut self) {
         Self::cancel_timer(&self.loop_handle, &mut self.osd_timer);
         let timeout = Duration::from_millis(self.state.config.modules.osd_timeout_ms.max(400));
@@ -966,7 +1036,16 @@ impl BarCrabApp {
                 self.brightness.update_config(&cfg.brightness);
                 self.layer.set_exclusive_zone(cfg.geometry.exclusive_zone);
                 let chameleon_was = self.state.config.tools.chameleon;
+                let wall_was = self.wall_signature();
+                let slideshow_was = self.state.config.wallpaper.slideshow_minutes;
                 self.state.apply_config(*cfg);
+                self.schedule_dodge_return();
+                if self.wall_signature() != wall_was {
+                    self.wall_invalidate();
+                }
+                if self.state.config.wallpaper.slideshow_minutes != slideshow_was {
+                    self.wall_schedule_slideshow();
+                }
                 if prev_output != next_output {
                     if matches!(next_output.as_str(), "follow" | "all") {
                         self.apply_output_mode();
@@ -1014,7 +1093,13 @@ impl BarCrabApp {
                     }
                 }
             }
-            AppEvent::CursorMoved { norm_x, norm_y } => {
+            AppEvent::CursorMoved {
+                norm_x,
+                norm_y,
+                local_x,
+                local_y,
+            } => {
+                self.state.global_cursor = Some((local_x, local_y));
                 if self.state.config.companion.enabled && self.state.config.companion.track_cursor {
                     // Convert monitor-normalized [-1, 1] cursor X into monitor logical X,
                     // then compute gaze relative to the bar's live horizontal screen position
@@ -1085,8 +1170,35 @@ impl BarCrabApp {
             }
             AppEvent::TrayUpdated(items) => {
                 self.state.tray_items = items;
+                let gone =
+                    self.state.tray_menu.as_ref().is_some_and(|m| {
+                        !self.state.tray_items.iter().any(|t| t.service == m.service)
+                    });
+                if gone {
+                    self.close_tray_menu();
+                }
                 self.state.sync_spring_targets();
                 self.request_redraw();
+            }
+            AppEvent::TrayMenuLoaded { service, root } => {
+                self.open_tray_menu(service, root);
+            }
+            AppEvent::TrayMenuFailed { service } => {
+                if let Some((pending, x, y)) = self.pending_tray_menu.take() {
+                    if pending == service {
+                        if let Some(item) =
+                            self.state.tray_items.iter().find(|t| t.service == service)
+                        {
+                            self.dbus.tray_action(
+                                item.bus_name.clone(),
+                                item.object_path.clone(),
+                                "ContextMenu",
+                                x.round() as i32,
+                                y.round() as i32,
+                            );
+                        }
+                    }
+                }
             }
             AppEvent::NotificationReceived(item) => {
                 if self.state.push_notification(item) {
@@ -1179,10 +1291,49 @@ impl BarCrabApp {
                 self.request_redraw();
             }
             AppEvent::WallpapersLoaded { directory, files } => {
+                // Empty folder but a wallpaper is set: offer the images next to it instead.
+                if files.is_empty() {
+                    let current =
+                        crate::wallpaper::expand_tilde(&self.state.config.wallpaper.current);
+                    if let Some(parent) = current.parent().filter(|p| p.is_dir()) {
+                        if parent.to_string_lossy() != directory.as_str() {
+                            self.wallpaper.scan_directory(
+                                parent.to_string_lossy().to_string(),
+                                self.event_tx.clone(),
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.state.wallpaper_dir = directory;
                 self.state.wallpapers = files;
                 self.state.wallpaper_page = 0;
+                if self.state.hub_tab == HubTab::Settings {
+                    self.request_wallpaper_thumbs();
+                }
                 self.request_redraw();
+            }
+            AppEvent::WallpaperThumb {
+                path,
+                width,
+                height,
+                bgra,
+            } => {
+                if let Some(hub) = self.renderer.hub.as_mut() {
+                    hub.put_thumb(path, width, height, &bgra);
+                }
+                self.request_redraw();
+            }
+            AppEvent::WallpaperFrame {
+                output,
+                path,
+                generation,
+                frame,
+            } => {
+                self.wall_frame_ready(output, path, generation, frame);
+            }
+            AppEvent::WallpaperPicked { path } => {
+                self.set_wallpaper(PathBuf::from(path));
             }
             AppEvent::WallpaperApplied { path, status } => {
                 self.state.config.wallpaper.current = path;
@@ -1469,6 +1620,7 @@ impl BarCrabApp {
             ControlRequest::Dodge { action } => {
                 Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
                 let pos = self.state.apply_dodge_action(action);
+                self.schedule_dodge_return();
                 self.request_redraw();
                 serde_json::json!({
                     "ok": true,
@@ -1722,11 +1874,68 @@ impl BarCrabApp {
                 self.request_redraw();
                 serde_json::json!({"ok": true, "chameleon": next}).to_string()
             }
+            ControlRequest::Wallpaper { action, value } => {
+                let v = value.unwrap_or_default();
+                match action.as_str() {
+                    "next" => self.wallpaper_step(1),
+                    "prev" => self.wallpaper_step(-1),
+                    "random" => self.wallpaper_step(0),
+                    "mode" => {
+                        self.state.config.wallpaper.mode =
+                            crate::wallengine::Placement::parse(&v).as_str().into();
+                        self.persist_config();
+                        self.wall_invalidate();
+                    }
+                    "transition" => {
+                        self.state.config.wallpaper.transition =
+                            crate::wallengine::TransitionKind::parse(&v).as_str().into();
+                        self.persist_config();
+                    }
+                    "slideshow" => {
+                        self.state.config.wallpaper.slideshow_minutes =
+                            v.trim_end_matches(['m', 'M']).trim().parse().unwrap_or(0);
+                        self.persist_config();
+                        self.wall_schedule_slideshow();
+                    }
+                    "engine" => {
+                        self.state.config.wallpaper.engine = if v.eq_ignore_ascii_case("external") {
+                            "external".into()
+                        } else {
+                            "builtin".into()
+                        };
+                        self.persist_config();
+                        self.wall_invalidate();
+                    }
+                    _ => {
+                        let path = crate::wallpaper::expand_tilde(&v);
+                        if !path.is_file() {
+                            return serde_json::json!({"ok": false, "error": format!("not a file: {}", path.display())}).to_string();
+                        }
+                        self.set_wallpaper(path);
+                    }
+                }
+                self.request_redraw();
+                let w = &self.state.config.wallpaper;
+                serde_json::json!({
+                    "ok": true,
+                    "wallpaper": w.current,
+                    "engine": w.engine,
+                    "mode": w.mode,
+                    "transition": w.transition,
+                    "slideshow_minutes": w.slideshow_minutes,
+                })
+                .to_string()
+            }
             ControlRequest::Reload => match load_from_path(&self.config_path) {
                 Ok(cfg) => {
                     self.brightness.update_config(&cfg.brightness);
                     self.layer.set_exclusive_zone(cfg.geometry.exclusive_zone);
+                    let wall_was = self.wall_signature();
                     self.state.apply_config(cfg);
+                    if self.wall_signature() != wall_was {
+                        self.wall_invalidate();
+                    }
+                    self.wall_schedule_slideshow();
                     self.apply_chameleon_colors();
                     self.request_redraw();
                     "{\"ok\":true,\"reloaded\":true}".into()
@@ -1740,6 +1949,7 @@ impl BarCrabApp {
                     NotchMode::Notification => "notification",
                     NotchMode::TransientOsd(_) => "osd",
                     NotchMode::Launcher => "launcher",
+                    NotchMode::TrayMenu => "tray-menu",
                 };
                 let externals: Vec<serde_json::Value> = self
                     .state
@@ -1801,12 +2011,697 @@ impl BarCrabApp {
                     "clipboard_entries": self.state.clipboard.len(),
                     "clipboard_protocol": match self.data_control { Some(DataControlManager::Ext(_)) => "ext-data-control-v1", Some(DataControlManager::Wlr(_)) => "zwlr-data-control-v1", None => "none" },
                     "chameleon": self.state.config.tools.chameleon,
+                    "wallpaper": self.state.config.wallpaper.current,
+                    "wallpaper_engine": self.state.config.wallpaper.engine,
+                    "wallpaper_surfaces": self.wall.surfaces.len(),
                     "launcher_apps": self.state.launcher.apps.len(),
                     "mirrors": self.mirrors.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
                 })
                 .to_string()
             }
         }
+    }
+
+    /// Pointer input goes to the Slint Hub layer while the Hub is open.
+    fn hub_routes_pointer(&self) -> bool {
+        matches!(self.state.mode, NotchMode::ExpandedHub) && self.renderer.hub.is_some()
+    }
+
+    /// Execute what the user did in the Slint Hub. Returns `true` if anything ran.
+    fn run_hub_commands(&mut self) -> bool {
+        use crate::ui::HubCommand as C;
+        let cmds = match self.renderer.hub.as_ref() {
+            Some(h) => h.take_commands(),
+            None => return false,
+        };
+        let any = !cmds.is_empty();
+        for cmd in cmds {
+            match cmd {
+                C::Workspace(i) => {
+                    if let Some(id) = self.state.workspaces.get(i).map(|w| w.id) {
+                        self.activate_hit(Some(HitAction::Workspace(id)), 0.0, 0.0);
+                    }
+                }
+                C::OpenPage(tab) => {
+                    self.select_hub_tab(tab);
+                    if tab == HubTab::Settings {
+                        self.request_wallpaper_thumbs();
+                    }
+                }
+                C::MediaPrev => self.activate_hit(Some(HitAction::MediaPrev), 0.0, 0.0),
+                C::MediaToggle => self.activate_hit(Some(HitAction::MediaPlayPause), 0.0, 0.0),
+                C::MediaNext => self.activate_hit(Some(HitAction::MediaNext), 0.0, 0.0),
+                C::Seek { frac, commit } => {
+                    self.state.seek_preview = Some(frac.clamp(0.0, 1.0));
+                    if commit {
+                        self.commit_seek();
+                    }
+                }
+                C::ToggleWifi => self.activate_hit(Some(HitAction::WifiToggle), 0.0, 0.0),
+                C::ToggleBt => self.activate_hit(Some(HitAction::BluetoothToggle), 0.0, 0.0),
+                C::ToggleDnd => self.activate_hit(Some(HitAction::ToggleDnd), 0.0, 0.0),
+                C::ToggleCaffeine => self.activate_hit(Some(HitAction::ToggleCaffeine), 0.0, 0.0),
+                C::ToggleTimer => self.activate_hit(Some(HitAction::ToggleTimer), 0.0, 0.0),
+                C::OpenClipboard => self.activate_hit(
+                    Some(HitAction::OpenLauncherTab(
+                        crate::launcher::LauncherTab::Clipboard,
+                    )),
+                    0.0,
+                    0.0,
+                ),
+                C::OpenPower => self.activate_hit(
+                    Some(HitAction::OpenLauncherTab(
+                        crate::launcher::LauncherTab::Power,
+                    )),
+                    0.0,
+                    0.0,
+                ),
+                C::ToggleMic => self.activate_hit(Some(HitAction::AudioMicMute), 0.0, 0.0),
+                C::CycleSink => self.activate_hit(Some(HitAction::AudioCycleSink), 0.0, 0.0),
+                C::TrayClick { index, right, x, y } => {
+                    if right {
+                        self.request_tray_menu(index, x, y);
+                    } else {
+                        self.activate_hit(Some(HitAction::TrayItem(index)), x, y);
+                    }
+                }
+                C::SetVolume(v) => self.apply_slider_drag(DragTarget::Audio { x: 0.0, w: 1.0 }, v),
+                C::ToggleMute => self.activate_hit(Some(HitAction::AudioMute), 0.0, 0.0),
+                C::SetBrightness(v) => {
+                    if self.state.internal_backlight.is_some() {
+                        self.apply_slider_drag(
+                            DragTarget::InternalBrightness { x: 0.0, w: 1.0 },
+                            v.max(0.01),
+                        );
+                    } else if let Some(bus) = self.state.external_displays.first().map(|d| d.bus) {
+                        self.apply_slider_drag(
+                            DragTarget::ExternalBrightness {
+                                bus,
+                                x: 0.0,
+                                w: 1.0,
+                            },
+                            v,
+                        );
+                    }
+                }
+                C::WifiRescan => self.activate_hit(Some(HitAction::WifiRescan), 0.0, 0.0),
+                C::WifiConnect(i) => self.activate_hit(Some(HitAction::WifiConnect(i)), 0.0, 0.0),
+                C::CalPrev => self.activate_hit(Some(HitAction::CalendarPrevMonth), 0.0, 0.0),
+                C::CalNext => self.activate_hit(Some(HitAction::CalendarNextMonth), 0.0, 0.0),
+                C::CalToday => self.activate_hit(Some(HitAction::CalendarToday), 0.0, 0.0),
+                C::AlertDismiss(i) => {
+                    self.activate_hit(Some(HitAction::HistoryDismiss(i)), 0.0, 0.0)
+                }
+                C::AlertsClear => self.activate_hit(Some(HitAction::HistoryClearAll), 0.0, 0.0),
+                C::Theme(i) => self.activate_hit(Some(HitAction::ApplyThemePreset(i)), 0.0, 0.0),
+                C::Swatch(i) => self.activate_hit(Some(HitAction::SelectAccentSwatch(i)), 0.0, 0.0),
+                C::Hue(v) => {
+                    self.apply_slider_drag(DragTarget::AccentHue { x: 0.0, w: 1.0 }, v);
+                    self.persist_config_soon();
+                }
+                C::BgOpacity(v) => {
+                    self.apply_slider_drag(DragTarget::BgOpacity { x: 0.0, w: 1.0 }, v);
+                    self.persist_config_soon();
+                }
+                C::Anim(i) => {
+                    if let Some(p) = crate::ui::host_anim_preset(i) {
+                        self.activate_hit(Some(HitAction::SetAnimPreset(p)), 0.0, 0.0);
+                    }
+                }
+                C::ToggleEyes => self.activate_hit(Some(HitAction::ToggleCompanion), 0.0, 0.0),
+                C::Output(i) => {
+                    let n = self.state.available_outputs.len();
+                    if i == 0 {
+                        self.activate_hit(Some(HitAction::SelectOutput(None)), 0.0, 0.0);
+                    } else if i <= n {
+                        self.activate_hit(Some(HitAction::SelectOutput(Some(i - 1))), 0.0, 0.0);
+                    } else {
+                        let output = if i == n + 1 { "follow" } else { "all" };
+                        self.handle_control_request(ControlRequest::SetOutput {
+                            output: output.into(),
+                        });
+                    }
+                }
+                C::WallSelect(i) => {
+                    if let Some(p) = self.renderer.hub_inputs.thumbs.get(i).cloned() {
+                        self.set_wallpaper(p);
+                    }
+                }
+                C::WallBrowse => self.activate_hit(Some(HitAction::WallpaperBrowse), 0.0, 0.0),
+                C::WallModeNext => self.activate_hit(Some(HitAction::WallpaperCycleMode), 0.0, 0.0),
+                C::WallTransitionNext => {
+                    self.activate_hit(Some(HitAction::WallpaperCycleTransition), 0.0, 0.0)
+                }
+                C::Slideshow(i) => {
+                    let minutes = crate::ui::SLIDESHOW_STEPS.get(i).copied().unwrap_or(0);
+                    self.state.config.wallpaper.slideshow_minutes = minutes;
+                    self.persist_config();
+                    self.wall_schedule_slideshow();
+                }
+                C::Display(i, v) => {
+                    if let Some(bus) = self.state.external_displays.get(i).map(|d| d.bus) {
+                        self.apply_slider_drag(
+                            DragTarget::ExternalBrightness {
+                                bus,
+                                x: 0.0,
+                                w: 1.0,
+                            },
+                            v,
+                        );
+                    }
+                }
+                C::Kbd(v) => self.apply_slider_drag(DragTarget::KbdBacklight { x: 0.0, w: 1.0 }, v),
+            }
+        }
+        if any {
+            self.request_redraw();
+        }
+        any
+    }
+
+    /// Apply a dragged / previewed media position.
+    fn commit_seek(&mut self) {
+        if let Some(frac) = self.state.seek_preview.take() {
+            let len = self.state.media.length_us.max(0);
+            let pos = (len as f64 * f64::from(frac)) as i64;
+            self.dbus.media_set_position(
+                self.state.media.track_id.clone(),
+                pos,
+                self.state.media.position_us,
+            );
+            self.state.media.position_us = pos;
+            self.state.springs.media_progress.set_target(frac);
+        }
+    }
+
+    /// Save the config shortly after the last slider change (not on every motion event).
+    fn persist_config_soon(&mut self) {
+        Self::cancel_timer(&self.loop_handle, &mut self.persist_timer);
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(700)),
+            |_, _, app: &mut BarCrabApp| {
+                app.persist_timer = None;
+                app.persist_config();
+                TimeoutAction::Drop
+            },
+        ) {
+            self.persist_timer = Some(tok);
+        }
+    }
+
+    /// Settings page: show up to 6 wallpapers around the current one and decode the
+    /// thumbnails that are missing (small, in a worker thread).
+    fn request_wallpaper_thumbs(&mut self) {
+        if self.state.wallpapers.is_empty() {
+            return;
+        }
+        let current = crate::wallpaper::expand_tilde(&self.state.config.wallpaper.current);
+        let n = self.state.wallpapers.len();
+        let at = self
+            .state
+            .wallpapers
+            .iter()
+            .position(|p| *p == current)
+            .unwrap_or(0);
+        let start = at.saturating_sub(2).min(n.saturating_sub(6));
+        let list: Vec<PathBuf> = self
+            .state
+            .wallpapers
+            .iter()
+            .skip(start)
+            .take(6)
+            .cloned()
+            .collect();
+        self.renderer.hub_inputs.thumbs = list.clone();
+        let missing: Vec<PathBuf> = list
+            .into_iter()
+            .filter(|p| self.renderer.hub.as_ref().is_some_and(|h| !h.has_thumb(p)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("barcrab-thumbs".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                for path in missing {
+                    if let Ok(f) = crate::wallengine::decode::render_file(
+                        &path,
+                        176,
+                        100,
+                        crate::wallengine::Placement::Fill,
+                        [11, 11, 13],
+                    ) {
+                        let _ = tx.send(AppEvent::WallpaperThumb {
+                            path,
+                            width: f.width,
+                            height: f.height,
+                            bgra: f.bgra,
+                        });
+                    }
+                }
+            });
+        self.request_redraw();
+    }
+
+    /// Run the action behind a left click (shared by the tiny-skia hit regions and the
+    /// Slint Hub callbacks).
+    fn activate_hit(&mut self, hit: Option<HitAction>, px: f32, py: f32) {
+        match hit {
+            Some(HitAction::TrayMenuRow(idx)) => {
+                self.activate_tray_menu_row(idx);
+            }
+            Some(HitAction::TrayMenuBack) => {
+                if let Some(m) = self.state.tray_menu.as_mut() {
+                    m.back();
+                }
+                self.state.sync_spring_targets();
+                self.request_redraw();
+            }
+            Some(HitAction::Workspace(id)) => {
+                self.compositor_backend.focus_workspace(id);
+            }
+            Some(HitAction::ToggleDnd) => {
+                self.state.dnd = !self.state.dnd;
+                self.state.sync_spring_targets();
+                self.request_redraw();
+            }
+            Some(HitAction::MediaPrev) => self.dbus.media_previous(),
+            Some(HitAction::MediaPlayPause) => self.dbus.media_play_pause(),
+            Some(HitAction::MediaNext) => self.dbus.media_next(),
+            Some(HitAction::AudioMute) => {
+                self.state.audio_muted = !self.state.audio_muted;
+                self.audio.toggle_mute();
+                self.request_redraw();
+            }
+            Some(HitAction::AudioMicMute) => {
+                self.state.audio_mic_muted = !self.state.audio_mic_muted;
+                self.audio.toggle_mic_mute();
+                self.request_redraw();
+            }
+            Some(HitAction::AudioCycleSink) => {
+                self.audio.cycle_sink();
+            }
+            Some(HitAction::WifiToggle) => {
+                let next = !self.state.network.wifi_enabled;
+                self.state.network.wifi_enabled = next;
+                self.network.set_wifi_enabled(next);
+                self.request_redraw();
+            }
+            Some(HitAction::BluetoothToggle) => {
+                let next = !self.state.network.bluetooth_enabled;
+                self.state.network.bluetooth_enabled = next;
+                self.network.set_bluetooth_enabled(next);
+                self.request_redraw();
+            }
+            Some(HitAction::WifiRescan) => {
+                self.network.refresh(true);
+            }
+            Some(HitAction::WifiConnect(idx)) => {
+                if let Some(net) = self.state.network.wifi_networks.get(idx).cloned() {
+                    if net.in_use {
+                        self.network
+                            .disconnect_device(self.state.network.device.clone());
+                    } else {
+                        self.network.connect_wifi(net.ssid);
+                    }
+                }
+            }
+            Some(HitAction::ApplyThemePreset(idx)) => {
+                self.state.apply_theme_preset(idx);
+                self.persist_config();
+                self.request_redraw();
+            }
+            Some(HitAction::SelectAccentSwatch(idx)) => {
+                self.state.apply_accent_swatch(idx);
+                self.persist_config();
+                self.request_redraw();
+            }
+            Some(HitAction::SetAnimPreset(preset)) => {
+                self.state.config.animation.preset = preset;
+                self.state.config.animation.stiffness = None;
+                self.state.config.animation.damping = None;
+                self.state.springs.apply_config_params(&self.state.config);
+                self.persist_config();
+                self.request_redraw();
+            }
+            Some(HitAction::SelectOutput(opt_idx)) => {
+                let target = match opt_idx {
+                    None => String::new(),
+                    Some(idx) => self
+                        .state
+                        .available_outputs
+                        .get(idx)
+                        .map(|o| o.name.clone())
+                        .unwrap_or_default(),
+                };
+                if self.rebind_output(&target) {
+                    self.state.config.geometry.output = target;
+                    self.persist_config();
+                    self.request_redraw();
+                }
+            }
+            Some(HitAction::ToggleCompanion) => {
+                let next = !self.state.config.companion.enabled;
+                self.state.config.companion.enabled = next;
+                if !next {
+                    Self::cancel_timer(&self.loop_handle, &mut self.companion_question_timer);
+                    self.state.dismiss_companion_question();
+                }
+                self.state.sync_spring_targets();
+                self.persist_config();
+                self.request_redraw();
+            }
+            Some(HitAction::PokeCompanion) => {
+                Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                if self.state.poke_companion() {
+                    if self.state.companion_question.is_some() {
+                        self.schedule_companion_question_dismiss();
+                    }
+                    self.request_redraw();
+                }
+            }
+            Some(HitAction::DismissQuestion) => {
+                Self::cancel_timer(&self.loop_handle, &mut self.companion_question_timer);
+                if self.state.dismiss_companion_question() {
+                    self.request_redraw();
+                }
+            }
+            Some(HitAction::TelemetryBar { .. }) => {
+                Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                self.state.hub_tab = HubTab::Controls;
+                self.enter_expanded_hub();
+            }
+            Some(HitAction::TrayItem(idx)) => {
+                Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                let menu_only = self
+                    .state
+                    .tray_items
+                    .get(idx)
+                    .is_some_and(|t| t.item_is_menu && !t.menu_path.is_empty());
+                if menu_only {
+                    self.request_tray_menu(idx, px, py);
+                } else if let Some(item) = self.state.tray_items.get(idx).cloned() {
+                    let method = if item.item_is_menu {
+                        "ContextMenu"
+                    } else {
+                        "Activate"
+                    };
+                    self.dbus.tray_action(
+                        item.bus_name,
+                        item.object_path,
+                        method,
+                        px.round() as i32,
+                        py.round() as i32,
+                    );
+                }
+            }
+            Some(HitAction::WallpaperBrowse) => {
+                self.wallpaper
+                    .pick_file_dialog(self.state.wallpaper_dir.clone(), self.event_tx.clone());
+            }
+            Some(HitAction::WallpaperCycleMode) => {
+                let next =
+                    crate::wallengine::Placement::parse(&self.state.config.wallpaper.mode).next();
+                self.state.config.wallpaper.mode = next.as_str().into();
+                self.persist_config();
+                self.wall_invalidate();
+                self.request_redraw();
+            }
+            Some(HitAction::WallpaperCycleTransition) => {
+                let next = crate::wallengine::TransitionKind::parse(
+                    &self.state.config.wallpaper.transition,
+                )
+                .next();
+                self.state.config.wallpaper.transition = next.as_str().into();
+                self.persist_config();
+                self.request_redraw();
+            }
+            Some(HitAction::CalendarPrevMonth) => {
+                self.state.calendar_prev_month();
+                self.request_redraw();
+            }
+            Some(HitAction::CalendarNextMonth) => {
+                self.state.calendar_next_month();
+                self.request_redraw();
+            }
+            Some(HitAction::CalendarToday) => {
+                self.state.calendar_reset_today();
+                self.request_redraw();
+            }
+            Some(HitAction::HistoryDismiss(idx)) => {
+                self.state.remove_history_item(idx);
+                self.request_redraw();
+            }
+            Some(HitAction::HistoryClearAll) => {
+                self.state.clear_notification_history();
+                self.request_redraw();
+            }
+            Some(HitAction::NotificationPrimary) => {
+                Self::cancel_timer(&self.loop_handle, &mut self.notif_timer);
+                let has_default = self
+                    .state
+                    .active_notification
+                    .as_ref()
+                    .is_some_and(|n| n.has_default_action);
+                if let Some(id) = self.state.dismiss_active_notification() {
+                    if has_default {
+                        self.dbus.notification_action(id, "default");
+                    }
+                    self.dbus.notification_closed(id, 2);
+                }
+                if self.state.active_notification.is_some() {
+                    self.schedule_notification_timer();
+                }
+                self.request_redraw();
+            }
+            Some(HitAction::LauncherTab(tab)) => {
+                self.state.launcher.set_tab(tab);
+                self.refresh_launcher();
+            }
+            Some(HitAction::LauncherRow(i)) => {
+                if self.state.launcher.selected == i {
+                    self.activate_launcher(Some(i));
+                } else {
+                    self.state.launcher.select(i);
+                    self.request_redraw();
+                }
+            }
+            Some(HitAction::ToggleCaffeine) => {
+                let on = self.state.caffeine.is_none();
+                if let Err(e) = self.set_caffeine(on, None) {
+                    self.synthetic_notification("Kafein açılamadı", &e);
+                }
+            }
+            Some(HitAction::ToggleTimer) => {
+                if self.state.timer.is_some() {
+                    self.stop_timer();
+                } else {
+                    let m = self.state.config.tools.pomodoro_minutes.clamp(1, 240);
+                    self.start_timer(TimerKind::Focus, m * 60);
+                }
+            }
+            Some(HitAction::OpenLauncherTab(tab)) => {
+                self.leave_expanded_hub();
+                self.open_launcher(tab);
+            }
+            None => {
+                if matches!(
+                    self.state.mode,
+                    NotchMode::Idle | NotchMode::TransientOsd(_)
+                ) {
+                    self.enter_expanded_hub();
+                }
+            }
+        }
+    }
+    // ------------------------------------------------------------------
+    // Tray menus (DBusMenu)
+    // ------------------------------------------------------------------
+
+    /// Right-click (or click on a menu-only item): ask the app for its DBusMenu.
+    /// Items without one fall back to `StatusNotifierItem.ContextMenu`.
+    fn request_tray_menu(&mut self, idx: usize, px: f32, py: f32) {
+        let Some(item) = self.state.tray_items.get(idx).cloned() else {
+            return;
+        };
+        if item.menu_path.is_empty() {
+            self.dbus.tray_action(
+                item.bus_name,
+                item.object_path,
+                "ContextMenu",
+                px.round() as i32,
+                py.round() as i32,
+            );
+            return;
+        }
+        let same = self
+            .state
+            .tray_menu
+            .as_ref()
+            .is_some_and(|m| m.service == item.service);
+        if matches!(self.state.mode, NotchMode::TrayMenu) {
+            self.close_tray_menu();
+            if same {
+                return;
+            }
+        }
+        self.pending_tray_menu = Some((item.service.clone(), px, py));
+        self.dbus
+            .tray_menu_open(item.service, item.bus_name, item.menu_path);
+    }
+
+    fn open_tray_menu(&mut self, service: String, root: crate::dbus::menu::MenuNode) {
+        // A refreshed layout (after entering a submenu) for the menu already on screen.
+        if matches!(self.state.mode, NotchMode::TrayMenu) {
+            if let Some(m) = self.state.tray_menu.as_mut() {
+                if m.service == service {
+                    m.replace_root(root);
+                    self.state.sync_spring_targets();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        let requested = self
+            .pending_tray_menu
+            .take()
+            .is_some_and(|(pending, _, _)| pending == service);
+        if !requested {
+            return;
+        }
+        let Some(item) = self
+            .state
+            .tray_items
+            .iter()
+            .find(|t| t.service == service)
+            .cloned()
+        else {
+            return;
+        };
+        if matches!(self.state.mode, NotchMode::Launcher) {
+            self.close_launcher();
+        }
+        Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+        Self::cancel_timer(&self.loop_handle, &mut self.hub_close_timer);
+        Self::cancel_timer(&self.loop_handle, &mut self.osd_timer);
+        self.state.dismiss_companion_question();
+        let title = [&item.title, &item.tooltip, &item.id]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_default();
+        let mut menu = crate::traymenu::TrayMenuState::new(
+            service,
+            item.bus_name,
+            item.menu_path,
+            title,
+            item.icon,
+            root,
+        );
+        menu.move_selection(1);
+        self.state.tray_menu = Some(menu);
+        self.state.set_mode(NotchMode::TrayMenu);
+        self.state.springs.height.impulse(180.0);
+        self.state.springs.eye_curious.set_target(0.4);
+        self.state.trigger_blink(false);
+        self.state.springs.claw_y.snap(0.0);
+        self.layer
+            .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        self.layer.commit();
+        self.request_redraw();
+    }
+
+    fn close_tray_menu(&mut self) {
+        Self::cancel_timer(&self.loop_handle, &mut self.tray_menu_timer);
+        if let Some(m) = self.state.tray_menu.take() {
+            self.dbus
+                .tray_menu_event(m.bus_name, m.menu_path, 0, "closed");
+        }
+        if !matches!(self.state.mode, NotchMode::TrayMenu) {
+            return;
+        }
+        self.state.springs.eye_curious.set_target(0.0);
+        self.layer
+            .set_keyboard_interactivity(KeyboardInteractivity::None);
+        self.layer.commit();
+        if self.state.active_notification.is_some() {
+            self.state.set_mode(NotchMode::Notification);
+            self.schedule_notification_timer();
+        } else {
+            self.state.set_mode(NotchMode::Idle);
+        }
+        self.request_redraw();
+    }
+
+    /// Click / Enter on a row: enter a submenu, or send `clicked` and close.
+    fn activate_tray_menu_row(&mut self, idx: usize) {
+        let Some(m) = self.state.tray_menu.as_mut() else {
+            return;
+        };
+        let Some(node) = m.rows().get(idx).map(|n| (*n).clone()) else {
+            return;
+        };
+        if !node.is_activatable() {
+            return;
+        }
+        m.hover(idx);
+        if node.submenu {
+            if m.enter(node.id) {
+                self.dbus.tray_menu_submenu(
+                    m.service.clone(),
+                    m.bus_name.clone(),
+                    m.menu_path.clone(),
+                    node.id,
+                );
+            }
+            self.state.springs.claw_snap.impulse(6.0);
+            self.state.sync_spring_targets();
+            self.request_redraw();
+            return;
+        }
+        self.dbus
+            .tray_menu_event(m.bus_name.clone(), m.menu_path.clone(), node.id, "clicked");
+        self.close_tray_menu();
+    }
+
+    fn tray_menu_key(&mut self, event: KeyEvent) {
+        let Some(m) = self.state.tray_menu.as_mut() else {
+            return;
+        };
+        match event.keysym {
+            Keysym::Escape => {
+                if !m.back() {
+                    self.close_tray_menu();
+                    return;
+                }
+            }
+            Keysym::Left | Keysym::KP_Left | Keysym::BackSpace => {
+                m.back();
+            }
+            Keysym::Up | Keysym::KP_Up => m.move_selection(-1),
+            Keysym::Down | Keysym::KP_Down | Keysym::Tab => m.move_selection(1),
+            Keysym::ISO_Left_Tab => m.move_selection(-1),
+            Keysym::Right | Keysym::KP_Right => {
+                if let Some(i) = m
+                    .selected
+                    .filter(|_| m.selected_node().is_some_and(|n| n.submenu))
+                {
+                    self.activate_tray_menu_row(i);
+                    return;
+                }
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                if let Some(i) = m.selected {
+                    self.activate_tray_menu_row(i);
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.state.sync_spring_targets();
+        self.request_redraw();
     }
 
     // ------------------------------------------------------------------
@@ -2787,6 +3682,7 @@ impl OutputHandler for BarCrabApp {
     ) {
         self.refresh_available_outputs();
         self.maybe_rebind_target_output();
+        self.wall_sync_surfaces();
     }
 
     fn update_output(
@@ -2797,6 +3693,7 @@ impl OutputHandler for BarCrabApp {
     ) {
         self.refresh_available_outputs();
         self.maybe_rebind_target_output();
+        self.wall_sync_surfaces();
     }
 
     fn output_destroyed(
@@ -2806,11 +3703,15 @@ impl OutputHandler for BarCrabApp {
         _output: wl_output::WlOutput,
     ) {
         self.refresh_available_outputs();
+        self.wall_sync_surfaces();
     }
 }
 
 impl LayerShellHandler for BarCrabApp {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.wall_closed(layer) {
+            return;
+        }
         if let Some(pos) = self
             .mirrors
             .iter()
@@ -2830,6 +3731,9 @@ impl LayerShellHandler for BarCrabApp {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.wall_configure(layer, configure.new_size) {
+            return;
+        }
         if let Some(m) = self
             .mirrors
             .iter_mut()
@@ -2934,6 +3838,11 @@ impl PointerHandler for BarCrabApp {
 
             match event.kind {
                 PointerEventKind::Enter { .. } => {
+                    if self.hub_routes_pointer() {
+                        if let Some(hub) = self.renderer.hub.as_ref() {
+                            hub.pointer_moved(px, py);
+                        }
+                    }
                     self.state.pointer_inside = true;
                     Self::cancel_timer(&self.loop_handle, &mut self.hub_close_timer);
 
@@ -2980,9 +3889,27 @@ impl PointerHandler for BarCrabApp {
                     self.request_redraw();
                 }
                 PointerEventKind::Leave { .. } => {
+                    if let Some(hub) = self.renderer.hub.as_ref() {
+                        hub.pointer_left();
+                    }
                     self.state.pointer_inside = false;
                     self.state.hovered_action = None;
                     Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
+                    if matches!(self.state.mode, NotchMode::TrayMenu) {
+                        Self::cancel_timer(&self.loop_handle, &mut self.tray_menu_timer);
+                        if let Ok(tok) = self.loop_handle.insert_source(
+                            Timer::from_duration(Duration::from_millis(1100)),
+                            |_, _, app: &mut BarCrabApp| {
+                                app.tray_menu_timer = None;
+                                if !app.state.pointer_inside {
+                                    app.close_tray_menu();
+                                }
+                                TimeoutAction::Drop
+                            },
+                        ) {
+                            self.tray_menu_timer = Some(tok);
+                        }
+                    }
 
                     if matches!(self.state.mode, NotchMode::Notification) {
                         self.state.notification_shown_at = Some(Instant::now());
@@ -3033,33 +3960,55 @@ impl PointerHandler for BarCrabApp {
                         self.state.set_eye_look(norm_x, norm_y);
                         self.request_redraw();
                     }
+                    if self.hub_routes_pointer() {
+                        if let Some(hub) = self.renderer.hub.as_ref() {
+                            hub.pointer_moved(px, py);
+                        }
+                        self.run_hub_commands();
+                        self.request_redraw();
+                        continue;
+                    }
                     if let Some(drag) = self.state.drag_target {
                         self.apply_slider_drag(drag, px);
                     } else {
                         let new_hov = self.state.hit_test(px, py);
                         if new_hov != self.state.hovered_action {
                             self.state.hovered_action = new_hov;
+                            if let (Some(HitAction::TrayMenuRow(i)), Some(m)) =
+                                (new_hov, self.state.tray_menu.as_mut())
+                            {
+                                m.hover(i);
+                            }
                             self.request_redraw();
                         }
                     }
                 }
                 PointerEventKind::Press { button, .. } => {
                     let hit = self.state.hit_test(px, py);
+                    if self.hub_routes_pointer()
+                        && hit != Some(HitAction::PokeCompanion)
+                        && (button == BTN_LEFT || button == BTN_RIGHT)
+                    {
+                        if let Some(hub) = self.renderer.hub.as_ref() {
+                            hub.pointer_button(px, py, button == BTN_RIGHT, true);
+                        }
+                        let handled = self.run_hub_commands();
+                        self.request_redraw();
+                        if handled || button == BTN_LEFT {
+                            continue;
+                        }
+                    }
                     if button == BTN_RIGHT && matches!(self.state.mode, NotchMode::Launcher) {
                         self.close_launcher();
                         continue;
                     }
+                    if button == BTN_RIGHT && matches!(self.state.mode, NotchMode::TrayMenu) {
+                        self.close_tray_menu();
+                        continue;
+                    }
                     if button == BTN_RIGHT {
                         if let Some(HitAction::TrayItem(idx)) = hit {
-                            if let Some(item) = self.state.tray_items.get(idx).cloned() {
-                                self.dbus.tray_action(
-                                    item.bus_name,
-                                    item.object_path,
-                                    "ContextMenu",
-                                    px.round() as i32,
-                                    py.round() as i32,
-                                );
-                            }
+                            self.request_tray_menu(idx, px, py);
                             continue;
                         }
                         if matches!(self.state.mode, NotchMode::Notification) {
@@ -3079,6 +4028,7 @@ impl PointerHandler for BarCrabApp {
                                 self.leave_expanded_hub();
                             }
                             self.state.trigger_right_click_dodge(px);
+                            self.schedule_dodge_return();
                             self.request_redraw();
                         }
                         continue;
@@ -3103,310 +4053,17 @@ impl PointerHandler for BarCrabApp {
                         continue;
                     }
 
-                    match hit {
-                        Some(HitAction::Workspace(id)) => {
-                            self.compositor_backend.focus_workspace(id);
-                        }
-                        Some(HitAction::SelectTab(tab)) => {
-                            self.select_hub_tab(tab);
-                        }
-                        Some(HitAction::ToggleDnd) => {
-                            self.state.dnd = !self.state.dnd;
-                            self.state.sync_spring_targets();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::MediaPrev) => self.dbus.media_previous(),
-                        Some(HitAction::MediaPlayPause) => self.dbus.media_play_pause(),
-                        Some(HitAction::MediaNext) => self.dbus.media_next(),
-                        Some(HitAction::AudioMute) => {
-                            self.state.audio_muted = !self.state.audio_muted;
-                            self.audio.toggle_mute();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::AudioMicMute) => {
-                            self.state.audio_mic_muted = !self.state.audio_mic_muted;
-                            self.audio.toggle_mic_mute();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::AudioCycleSink) => {
-                            self.audio.cycle_sink();
-                        }
-                        Some(HitAction::AudioSlider { x, w }) => {
-                            let drag = DragTarget::Audio { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::InternalBrightnessSlider { x, w }) => {
-                            let drag = DragTarget::InternalBrightness { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::ExternalBrightnessSlider { bus, x, w }) => {
-                            let drag = DragTarget::ExternalBrightness { bus, x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::KbdBacklightSlider { x, w }) => {
-                            let drag = DragTarget::KbdBacklight { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::KbdBacklightLevel { level }) => {
-                            let _ = self.apply_kbd_backlight(level, false);
-                        }
-                        Some(HitAction::WifiToggle) => {
-                            let next = !self.state.network.wifi_enabled;
-                            self.state.network.wifi_enabled = next;
-                            self.network.set_wifi_enabled(next);
-                            self.request_redraw();
-                        }
-                        Some(HitAction::BluetoothToggle) => {
-                            let next = !self.state.network.bluetooth_enabled;
-                            self.state.network.bluetooth_enabled = next;
-                            self.network.set_bluetooth_enabled(next);
-                            self.request_redraw();
-                        }
-                        Some(HitAction::WifiRescan) => {
-                            self.network.refresh(true);
-                        }
-                        Some(HitAction::WifiConnect(idx)) => {
-                            if let Some(net) = self.state.network.wifi_networks.get(idx).cloned() {
-                                if net.in_use {
-                                    self.network
-                                        .disconnect_device(self.state.network.device.clone());
-                                } else {
-                                    self.network.connect_wifi(net.ssid);
-                                }
-                            }
-                        }
-                        Some(HitAction::ApplyThemePreset(idx)) => {
-                            self.state.apply_theme_preset(idx);
-                            self.persist_config();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::SelectAccentSwatch(idx)) => {
-                            self.state.apply_accent_swatch(idx);
-                            self.persist_config();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::AccentHueSlider { x, w }) => {
-                            let drag = DragTarget::AccentHue { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::BgOpacitySlider { x, w }) => {
-                            let drag = DragTarget::BgOpacity { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.apply_slider_drag(drag, px);
-                        }
-                        Some(HitAction::SetAnimPreset(preset)) => {
-                            self.state.config.animation.preset = preset;
-                            self.state.config.animation.stiffness = None;
-                            self.state.config.animation.damping = None;
-                            self.state.springs.apply_config_params(&self.state.config);
-                            self.persist_config();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::SelectOutput(opt_idx)) => {
-                            let target = match opt_idx {
-                                None => String::new(),
-                                Some(idx) => self
-                                    .state
-                                    .available_outputs
-                                    .get(idx)
-                                    .map(|o| o.name.clone())
-                                    .unwrap_or_default(),
-                            };
-                            if self.rebind_output(&target) {
-                                self.state.config.geometry.output = target;
-                                self.persist_config();
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::ToggleCompanion) => {
-                            let next = !self.state.config.companion.enabled;
-                            self.state.config.companion.enabled = next;
-                            if !next {
-                                Self::cancel_timer(
-                                    &self.loop_handle,
-                                    &mut self.companion_question_timer,
-                                );
-                                self.state.dismiss_companion_question();
-                            }
-                            self.state.sync_spring_targets();
-                            self.persist_config();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::PokeCompanion) => {
-                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
-                            if self.state.poke_companion() {
-                                if self.state.companion_question.is_some() {
-                                    self.schedule_companion_question_dismiss();
-                                }
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::DismissQuestion) => {
-                            Self::cancel_timer(
-                                &self.loop_handle,
-                                &mut self.companion_question_timer,
-                            );
-                            if self.state.dismiss_companion_question() {
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::TelemetryBar { .. }) => {
-                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
-                            self.state.hub_tab = HubTab::Controls;
-                            self.enter_expanded_hub();
-                        }
-                        Some(HitAction::TrayItem(idx)) => {
-                            Self::cancel_timer(&self.loop_handle, &mut self.hover_open_timer);
-                            if let Some(item) = self.state.tray_items.get(idx).cloned() {
-                                let method = if item.item_is_menu {
-                                    "ContextMenu"
-                                } else {
-                                    "Activate"
-                                };
-                                self.dbus.tray_action(
-                                    item.bus_name,
-                                    item.object_path,
-                                    method,
-                                    px.round() as i32,
-                                    py.round() as i32,
-                                );
-                            }
-                        }
-                        Some(HitAction::WallpaperPrev) => {
-                            if !self.state.wallpapers.is_empty() {
-                                let pages = self.state.wallpapers.len().div_ceil(3);
-                                self.state.wallpaper_page = if self.state.wallpaper_page == 0 {
-                                    pages.saturating_sub(1)
-                                } else {
-                                    self.state.wallpaper_page - 1
-                                };
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::WallpaperNext) => {
-                            if !self.state.wallpapers.is_empty() {
-                                let pages = self.state.wallpapers.len().div_ceil(3);
-                                self.state.wallpaper_page =
-                                    (self.state.wallpaper_page + 1) % pages.max(1);
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::WallpaperBrowse) => {
-                            self.wallpaper.pick_file_dialog(
-                                self.state.wallpaper_dir.clone(),
-                                self.state.config.wallpaper.command.clone(),
-                                self.event_tx.clone(),
-                            );
-                        }
-                        Some(HitAction::WallpaperSelect(idx)) => {
-                            if let Some(path) = self.state.wallpapers.get(idx).cloned() {
-                                self.state.wallpaper_status = "Applying…".into();
-                                self.wallpaper.apply(
-                                    path,
-                                    self.state.config.wallpaper.command.clone(),
-                                    self.event_tx.clone(),
-                                );
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::CalendarPrevMonth) => {
-                            self.state.calendar_prev_month();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::CalendarNextMonth) => {
-                            self.state.calendar_next_month();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::CalendarToday) => {
-                            self.state.calendar_reset_today();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::HistoryPrevPage) => {
-                            self.state.history_prev_page();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::HistoryNextPage) => {
-                            self.state.history_next_page();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::HistoryDismiss(idx)) => {
-                            self.state.remove_history_item(idx);
-                            self.request_redraw();
-                        }
-                        Some(HitAction::HistoryClearAll) => {
-                            self.state.clear_notification_history();
-                            self.request_redraw();
-                        }
-                        Some(HitAction::NotificationPrimary) => {
-                            Self::cancel_timer(&self.loop_handle, &mut self.notif_timer);
-                            let has_default = self
-                                .state
-                                .active_notification
-                                .as_ref()
-                                .is_some_and(|n| n.has_default_action);
-                            if let Some(id) = self.state.dismiss_active_notification() {
-                                if has_default {
-                                    self.dbus.notification_action(id, "default");
-                                }
-                                self.dbus.notification_closed(id, 2);
-                            }
-                            if self.state.active_notification.is_some() {
-                                self.schedule_notification_timer();
-                            }
-                            self.request_redraw();
-                        }
-                        Some(HitAction::LauncherTab(tab)) => {
-                            self.state.launcher.set_tab(tab);
-                            self.refresh_launcher();
-                        }
-                        Some(HitAction::LauncherRow(i)) => {
-                            if self.state.launcher.selected == i {
-                                self.activate_launcher(Some(i));
-                            } else {
-                                self.state.launcher.select(i);
-                                self.request_redraw();
-                            }
-                        }
-                        Some(HitAction::ToggleCaffeine) => {
-                            let on = self.state.caffeine.is_none();
-                            if let Err(e) = self.set_caffeine(on, None) {
-                                self.synthetic_notification("Kafein açılamadı", &e);
-                            }
-                        }
-                        Some(HitAction::ToggleTimer) => {
-                            if self.state.timer.is_some() {
-                                self.stop_timer();
-                            } else {
-                                let m = self.state.config.tools.pomodoro_minutes.clamp(1, 240);
-                                self.start_timer(TimerKind::Focus, m * 60);
-                            }
-                        }
-                        Some(HitAction::OpenLauncherTab(tab)) => {
-                            self.leave_expanded_hub();
-                            self.open_launcher(tab);
-                        }
-                        Some(HitAction::MediaSeek { x, w }) => {
-                            let drag = DragTarget::MediaSeek { x, w };
-                            self.state.drag_target = Some(drag);
-                            self.state.seek_preview = Some(((px - x) / w.max(1.0)).clamp(0.0, 1.0));
-                            self.request_redraw();
-                        }
-                        None => {
-                            if matches!(
-                                self.state.mode,
-                                NotchMode::Idle | NotchMode::TransientOsd(_)
-                            ) {
-                                self.enter_expanded_hub();
-                            }
-                        }
-                    }
+                    self.activate_hit(hit, px, py);
                 }
-                PointerEventKind::Release { .. } => {
+                PointerEventKind::Release { button, .. } => {
+                    if self.hub_routes_pointer() {
+                        if let Some(hub) = self.renderer.hub.as_ref() {
+                            hub.pointer_button(px, py, button == BTN_RIGHT, false);
+                        }
+                        self.run_hub_commands();
+                        self.request_redraw();
+                        continue;
+                    }
                     if let Some(DragTarget::MediaSeek { .. }) = self.state.drag_target {
                         self.state.drag_target = None;
                         if let Some(frac) = self.state.seek_preview.take() {
@@ -3434,6 +4091,23 @@ impl PointerHandler for BarCrabApp {
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
+                    if self.hub_routes_pointer() {
+                        let steps = if vertical.value120 != 0 {
+                            vertical.value120 as f32 / 120.0
+                        } else if vertical.discrete != 0 {
+                            vertical.discrete as f32
+                        } else {
+                            (vertical.absolute / 10.0) as f32
+                        };
+                        if steps.abs() > 0.01 {
+                            if let Some(hub) = self.renderer.hub.as_ref() {
+                                hub.pointer_scroll(px, py, -steps * 40.0);
+                            }
+                            self.run_hub_commands();
+                            self.request_redraw();
+                        }
+                        continue;
+                    }
                     let delta_dir = if vertical.discrete != 0 {
                         if vertical.discrete < 0 {
                             1
@@ -3452,41 +4126,20 @@ impl PointerHandler for BarCrabApp {
                     if delta_dir == 0 {
                         continue;
                     }
-
-                    // Context-aware wheel scroll: over a brightness slider adjusts that slider;
-                    // anywhere else on the notch adjusts audio volume!
-                    match self.state.hit_test(px, py) {
-                        Some(HitAction::InternalBrightnessSlider { .. }) => {
-                            if let Some(cur) =
-                                self.state.internal_backlight.as_ref().map(|b| b.percent)
-                            {
-                                let step = self.state.config.brightness.ddcutil_step.max(1);
-                                let next = (cur as i32 + delta_dir * step).clamp(1, 100) as u8;
-                                self.apply_internal_brightness(next, false);
-                            }
+                    if matches!(self.state.mode, NotchMode::TrayMenu) {
+                        if let Some(m) = self.state.tray_menu.as_mut() {
+                            m.scroll_by(-delta_dir);
                         }
-                        Some(HitAction::ExternalBrightnessSlider { bus, .. }) => {
-                            let step = self.state.config.brightness.ddcutil_step.max(1);
-                            let _ = self.apply_external_brightness(
-                                Some(bus),
-                                ValueChange::Delta(delta_dir * step),
-                                false,
-                            );
-                        }
-                        Some(HitAction::KbdBacklightLevel { .. })
-                        | Some(HitAction::KbdBacklightSlider { .. }) => {
-                            if let Some(kbd) = self.state.kbd_backlight {
-                                let next = step_kbd_level(kbd.level, kbd.max, delta_dir);
-                                let _ = self.apply_kbd_backlight(next, false);
-                            }
-                        }
-                        _ => {
-                            let step = self.state.config.modules.audio_step.max(1);
-                            let next = (self.state.audio_volume as i32 + delta_dir * step)
-                                .clamp(0, 150) as u8;
-                            self.apply_volume(next, true);
-                        }
+                        self.state.sync_spring_targets();
+                        self.request_redraw();
+                        continue;
                     }
+
+                    // Wheel over the compact notch adjusts the volume (Hub pills handle their own).
+                    let step = self.state.config.modules.audio_step.max(1);
+                    let next =
+                        (self.state.audio_volume as i32 + delta_dir * step).clamp(0, 150) as u8;
+                    self.apply_volume(next, true);
                 }
             }
         }
@@ -4052,7 +4705,11 @@ impl KeyboardHandler for BarCrabApp {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.launcher_key(event);
+        if matches!(self.state.mode, NotchMode::TrayMenu) {
+            self.tray_menu_key(event);
+        } else {
+            self.launcher_key(event);
+        }
     }
 
     fn repeat_key(

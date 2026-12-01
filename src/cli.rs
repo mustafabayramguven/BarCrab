@@ -52,6 +52,8 @@ CONTROL COMMANDS (`barcrab ctl`):
   power                <lock | suspend | logout | reboot | shutdown>   (opens the 2-step menu)
   clipboard            <show | list | clear>
   chameleon            <toggle | on | off>
+  wallpaper            <PATH | next | prev | random | mode fill|fit|center|tile |
+                        transition grow|fade|wipe|none | slideshow MIN | engine builtin|external>
   reload
   status
 
@@ -219,10 +221,26 @@ fn parse_ctl(args: &[&str]) -> Result<ControlRequest, String> {
             };
             Ok(ControlRequest::Chameleon { action })
         }
+        "wallpaper" | "wall" | "duvar" => {
+            let (action, value) = match rest {
+                [] => return Err("wallpaper needs a path or an action (next, prev, random…)".into()),
+                [a @ ("next" | "prev" | "random")] => ((*a).to_string(), None),
+                [a @ ("mode" | "transition" | "slideshow" | "engine"), v] => {
+                    ((*a).to_string(), Some((*v).to_string()))
+                }
+                [a @ ("mode" | "transition" | "slideshow" | "engine")] => {
+                    return Err(format!("wallpaper {a} needs a value"))
+                }
+                ["set", path] => ("set".to_string(), Some(absolute_path(path))),
+                [path] => ("set".to_string(), Some(absolute_path(path))),
+                _ => return Err("Usage: barcrab ctl wallpaper <PATH | next | prev | random | mode M | transition T | slideshow MIN | engine E>".into()),
+            };
+            Ok(ControlRequest::Wallpaper { action, value })
+        }
         "reload" => Ok(ControlRequest::Reload),
         "status" => Ok(ControlRequest::Status),
         other => Err(format!(
-            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, dodge, toggle-hub, open-network, open-calendar, open-notifications, clear-notifications, open-settings, set-output, poke, dnd, launcher, caffeine, timer, power, clipboard, chameleon, reload, status."
+            "Unknown ctl command `{other}`. Expected: brightness, kbd-backlight, volume, dodge, toggle-hub, open-network, open-calendar, open-notifications, clear-notifications, open-settings, set-output, poke, dnd, launcher, caffeine, timer, power, clipboard, chameleon, wallpaper, reload, status."
         )),
     }
 }
@@ -401,6 +419,17 @@ fn parse_dnd(args: &[&str]) -> Result<ControlRequest, String> {
         _ => return Err("Expected dnd action: `toggle`, `on`, or `off`".into()),
     };
     Ok(ControlRequest::Dnd { action })
+}
+
+/// Resolve a user-given path against the caller's working directory (the daemon has its own).
+fn absolute_path(raw: &str) -> String {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() || raw.starts_with('~') {
+        return raw.to_string();
+    }
+    std::env::current_dir()
+        .map(|d| d.join(p).to_string_lossy().to_string())
+        .unwrap_or_else(|_| raw.to_string())
 }
 
 #[cfg(test)]

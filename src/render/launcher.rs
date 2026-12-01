@@ -156,7 +156,7 @@ fn decode_icon(path: &Path, max_dim: u32) -> Option<TrayIconRgba> {
     ))
 }
 
-fn stroke_pts(
+pub(super) fn stroke_pts(
     pm: &mut PixmapMut<'_>,
     pts: &[(f32, f32)],
     close: bool,

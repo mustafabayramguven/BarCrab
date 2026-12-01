@@ -1,0 +1,1392 @@
+// BarCrab Hub — Concept "A + C".
+//
+// The obsidian shell (with its scalloped bottom edge) and the crab eyes are drawn by the
+// Rust/tiny-skia engine so they can morph out of the compact notch. This component draws
+// everything else on a transparent canvas the size of the bar surface:
+//   - inside the shell: header + the bento card grid (A) or one of the pages
+//   - outside the shell: two arms whose claws hold the volume / brightness pills, and four
+//     legs hanging from the shell with the page tabs (C)
+
+import { Theme, Icons, Icon, Tile, RoundToggle, MiniButton, Chip, HSlider, VPill, Caption } from "widgets.slint";
+
+export { Theme }
+
+export struct WsItem { label: string, active: bool, occupied: bool }
+export struct TrayEntry { icon: image, has-icon: bool, letter: string }
+export struct WifiItem { ssid: string, signal: int, secured: bool, in-use: bool }
+export struct DayCell { label: string, current: bool, today: bool }
+export struct AlertItem { app: string, summary: string, body: string, time: string }
+export struct ChipItem { label: string, active: bool }
+export struct SwatchItem { color: color, active: bool }
+export struct ThumbItem { img: image, active: bool }
+export struct DisplayItem { name: string, value: float }
+
+export enum HubPage { main, network, calendar, alerts, settings }
+
+// ---------------------------------------------------------------------------------------
+// Main page: bento grid
+// ---------------------------------------------------------------------------------------
+
+component MediaCard inherits Tile {
+    in property <bool> active;
+    in property <string> title;
+    in property <string> artist;
+    in property <bool> playing;
+    in property <float> progress;
+    in property <string> elapsed;
+    in property <string> remaining;
+    in property <bool> has-art;
+    in property <image> art;
+    in property <color> glow;
+    callback prev();
+    callback toggle();
+    callback next();
+    callback seek(float, bool);
+
+    background: root.active ? @radial-gradient(circle, root.glow.with-alpha(0.55) 0%, Theme.tile 72%) : Theme.tile;
+
+    if !root.active: VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { d: Icons.headphones; size: 22px; color: Theme.mute; }
+        }
+        Text {
+            text: "Şu an çalan yok";
+            font-family: Theme.font;
+            font-size: 12px;
+            color: Theme.mute;
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.active: VerticalLayout {
+        padding: 14px;
+        spacing: 0px;
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+            height: 60px;
+            Rectangle {
+                width: 60px;
+                height: 60px;
+                border-radius: 12px;
+                background: root.has-art ? transparent : Theme.well;
+                if root.has-art: Image {
+                    width: 60px;
+                    height: 60px;
+                    source: root.art;
+                    image-fit: cover;
+                }
+                if !root.has-art: Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    d: Icons.headphones;
+                    size: 22px;
+                    color: Theme.dim;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+                Text {
+                    text: root.title;
+                    font-family: Theme.font;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.artist;
+                    font-family: Theme.font;
+                    font-size: 11.5px;
+                    color: #b5aaa3;
+                    overflow: elide;
+                }
+            }
+        }
+        Rectangle { }
+        scrub := Rectangle {
+            height: 16px;
+            property <float> shown: drag.pressed ? clamp(drag.mouse-x / self.width, 0, 1) : root.progress;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: drag.has-hover || drag.pressed ? 6px : 4px;
+                border-radius: self.height / 2;
+                background: #3a3434;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * scrub.shown;
+                    border-radius: parent.border-radius;
+                    background: Theme.accent;
+                }
+            }
+            if drag.pressed || drag.has-hover: Rectangle {
+                x: parent.width * scrub.shown - self.width / 2;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: Theme.accent;
+            }
+            drag := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.seek(clamp(self.mouse-x / self.width, 0, 1), false);
+                    } else if (ev.kind == PointerEventKind.up) {
+                        root.seek(clamp(self.mouse-x / self.width, 0, 1), true);
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.seek(clamp(self.mouse-x / self.width, 0, 1), false);
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 14px;
+            Text { text: root.elapsed; font-family: Theme.font; font-size: 10px; color: #b5aaa3; }
+            Text { text: root.remaining; font-family: Theme.font; font-size: 10px; color: #b5aaa3; horizontal-alignment: right; }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 22px;
+            height: 42px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: pta.has-hover ? Theme.well : transparent;
+                    Icon { x: 6px; y: 6px; d: Icons.prev; filled: true; size: 16px; }
+                    pta := TouchArea { clicked => { root.prev(); } }
+                }
+            }
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: tta.has-hover ? Theme.accent.darker(0.08) : Theme.accent;
+                Icon {
+                    x: (parent.width - self.width) / 2 + (root.playing ? 0 : 1.5px);
+                    y: (parent.height - self.height) / 2;
+                    d: root.playing ? Icons.pause : Icons.play;
+                    filled: true;
+                    size: 16px;
+                    color: Theme.ink;
+                }
+                tta := TouchArea { clicked => { root.toggle(); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: nta.has-hover ? Theme.well : transparent;
+                    Icon { x: 6px; y: 6px; d: Icons.next; filled: true; size: 16px; }
+                    nta := TouchArea { clicked => { root.next(); } }
+                }
+            }
+        }
+    }
+}
+
+component RingTile inherits Tile {
+    in property <bool> active;
+    in property <string> big;
+    in property <string> small;
+    in property <float> progress;
+    interactive: true;
+    property <angle> sweep: 360deg * clamp(root.progress, 0.0001, 0.9999);
+    VerticalLayout {
+        padding: 14px;
+        alignment: space-between;
+        Rectangle {
+            width: 34px;
+            height: 34px;
+            Path {
+                width: 34px;
+                height: 34px;
+                viewbox-width: 34;
+                viewbox-height: 34;
+                commands: "M31 17A14 14 0 1 1 3 17A14 14 0 1 1 31 17Z";
+                stroke: Theme.well;
+                stroke-width: 4px;
+                fill: transparent;
+            }
+            if root.active: Path {
+                width: 34px;
+                height: 34px;
+                viewbox-width: 34;
+                viewbox-height: 34;
+                commands: "M17 3A14 14 0 " + (root.progress > 0.5 ? "1" : "0") + " 1 "
+                    + (17 + 14 * Math.sin(root.sweep)) + " " + (17 - 14 * Math.cos(root.sweep));
+                stroke: Theme.accent;
+                stroke-width: 4px;
+                stroke-line-cap: round;
+                fill: transparent;
+            }
+            if !root.active: Icon {
+                x: 9px;
+                y: 9px;
+                d: Icons.timer;
+                color: Theme.dim;
+            }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.big; font-family: Theme.font; font-size: 15px; font-weight: 600; color: Theme.text; }
+            Text { text: root.small; font-family: Theme.font; font-size: 10px; color: Theme.dim; }
+        }
+    }
+}
+
+component MainPage inherits Rectangle {
+    // media
+    in property <bool> media-active;
+    in property <string> media-title;
+    in property <string> media-artist;
+    in property <bool> media-playing;
+    in property <float> media-progress;
+    in property <string> media-elapsed;
+    in property <string> media-remaining;
+    in property <bool> has-art;
+    in property <image> art;
+    in property <color> glow;
+    // toggles
+    in property <bool> wifi-on;
+    in property <bool> bt-on;
+    in property <bool> dnd;
+    in property <bool> caffeine-on;
+    in property <string> caffeine-label;
+    // tools
+    in property <bool> timer-active;
+    in property <string> timer-label;
+    in property <string> timer-kind;
+    in property <float> timer-progress;
+    in property <int> clip-count;
+    in property <bool> mic-muted;
+    in property <string> sink-label;
+    // footer
+    in property <[TrayEntry]> tray;
+    in property <string> telemetry;
+
+    callback media-prev();
+    callback media-toggle();
+    callback media-next();
+    callback seek(float, bool);
+    callback toggle-wifi();
+    callback toggle-bt();
+    callback toggle-dnd();
+    callback toggle-caffeine();
+    callback toggle-timer();
+    callback open-clipboard();
+    callback open-power();
+    callback toggle-mic();
+    callback cycle-sink();
+    callback tray-click(int, bool, length, length);
+
+    property <length> gap: 10px;
+    property <length> cw: (self.width - 3 * self.gap) / 4;
+    property <length> rh: 112px;
+
+    MediaCard {
+        x: 0;
+        y: 0;
+        width: 2 * root.cw + root.gap;
+        height: 2 * root.rh + root.gap;
+        active: root.media-active;
+        title: root.media-title;
+        artist: root.media-artist;
+        playing: root.media-playing;
+        progress: root.media-progress;
+        elapsed: root.media-elapsed;
+        remaining: root.media-remaining;
+        has-art: root.has-art;
+        art: root.art;
+        glow: root.glow;
+        prev => { root.media-prev(); }
+        toggle => { root.media-toggle(); }
+        next => { root.media-next(); }
+        seek(f, c) => { root.seek(f, c); }
+    }
+
+    Tile {
+        x: 2 * (root.cw + root.gap);
+        y: 0;
+        width: 2 * root.cw + root.gap;
+        height: root.rh;
+        HorizontalLayout {
+            alignment: space-around;
+            padding-top: 14px;
+            RoundToggle { on: root.wifi-on; label: "Wi‑Fi"; icon: Icons.wifi; clicked => { root.toggle-wifi(); } }
+            RoundToggle { on: root.bt-on; label: "Bluetooth"; icon: Icons.bluetooth; clicked => { root.toggle-bt(); } }
+            RoundToggle { on: root.dnd; label: "Sessiz"; icon: Icons.moon; clicked => { root.toggle-dnd(); } }
+            RoundToggle {
+                on: root.caffeine-on;
+                label: root.caffeine-on ? root.caffeine-label : "Kafein";
+                icon: Icons.cup;
+                clicked => { root.toggle-caffeine(); }
+            }
+        }
+    }
+
+    RingTile {
+        x: 2 * (root.cw + root.gap);
+        y: root.rh + root.gap;
+        width: root.cw;
+        height: root.rh;
+        active: root.timer-active;
+        big: root.timer-active ? root.timer-label : "Pomodoro";
+        small: root.timer-active ? root.timer-kind : "25 dk odak";
+        progress: root.timer-progress;
+        clicked => { root.toggle-timer(); }
+    }
+
+    Rectangle {
+        x: 3 * (root.cw + root.gap);
+        y: root.rh + root.gap;
+        width: root.cw;
+        height: root.rh;
+        property <length> half-w: (self.width - 6px) / 2;
+        property <length> half-h: (self.height - 6px) / 2;
+        MiniButton { x: 0; y: 0; width: parent.half-w; height: parent.half-h; icon: Icons.clipboard; label: root.clip-count > 0 ? "Pano " + root.clip-count : "Pano"; clicked => { root.open-clipboard(); } }
+        MiniButton { x: parent.half-w + 6px; y: 0; width: parent.half-w; height: parent.half-h; icon: Icons.power; label: "Güç"; clicked => { root.open-power(); } }
+        MiniButton { x: 0; y: parent.half-h + 6px; width: parent.half-w; height: parent.half-h; icon: root.mic-muted ? Icons.mic-off : Icons.mic; label: root.mic-muted ? "Kapalı" : "Mikrofon"; on: root.mic-muted; clicked => { root.toggle-mic(); } }
+        MiniButton { x: parent.half-w + 6px; y: parent.half-h + 6px; width: parent.half-w; height: parent.half-h; icon: Icons.headphones; label: root.sink-label; clicked => { root.cycle-sink(); } }
+    }
+
+    // footer strip: tray (left), telemetry (right)
+    Rectangle {
+        x: 0;
+        y: 2 * (root.rh + root.gap);
+        width: root.width;
+        height: 34px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            for t[i] in root.tray: VerticalLayout {
+              alignment: center;
+              Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: 9px;
+                background: ta.has-hover ? Theme.well : Theme.tile-2;
+                if t.has-icon: Image {
+                    x: 5px;
+                    y: 5px;
+                    width: 18px;
+                    height: 18px;
+                    source: t.icon;
+                }
+                if !t.has-icon: Text {
+                    text: t.letter;
+                    font-family: Theme.font;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                ta := TouchArea {
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.tray-click(i, false, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.tray-click(i, true, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+              }
+            }
+        }
+        Text {
+            x: parent.width - self.width;
+            height: parent.height;
+            text: root.telemetry;
+            font-family: Theme.font;
+            font-size: 11px;
+            color: Theme.dim;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------------------
+
+component NetworkPage inherits Rectangle {
+    in property <bool> available;
+    in property <string> name;
+    in property <string> sub;
+    in property <string> speed;
+    in property <bool> connected;
+    in property <bool> wifi-on;
+    in property <bool> bt-on;
+    in property <[WifiItem]> networks;
+    callback toggle-wifi();
+    callback toggle-bt();
+    callback rescan();
+    callback connect(int);
+
+    VerticalLayout {
+        spacing: 10px;
+        Tile {
+            height: 64px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 18px;
+                        background: root.connected ? Theme.accent : Theme.well;
+                        Icon { x: 9px; y: 9px; d: Icons.globe; size: 18px; color: root.connected ? Theme.ink : Theme.dim; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: root.name; font-family: Theme.font; font-size: 14px; font-weight: 600; color: Theme.text; overflow: elide; }
+                    Text { text: root.sub; font-family: Theme.font; font-size: 11px; color: Theme.dim; overflow: elide; }
+                }
+                Text { text: root.speed; font-family: Theme.font; font-size: 11px; color: Theme.dim; vertical-alignment: center; horizontal-alignment: right; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Chip { text: "Wi‑Fi"; active: root.wifi-on; clicked => { root.toggle-wifi(); } }
+            Chip { text: "Bluetooth"; active: root.bt-on; clicked => { root.toggle-bt(); } }
+            Chip { text: "Yeniden tara"; clicked => { root.rescan(); } }
+        }
+        Tile {
+            if !root.available: Text {
+                text: "NetworkManager (nmcli) bulunamadı";
+                font-family: Theme.font;
+                font-size: 12px;
+                color: Theme.mute;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.available && root.networks.length == 0: Text {
+                text: root.wifi-on ? "Ağ aranıyor…" : "Wi‑Fi kapalı";
+                font-family: Theme.font;
+                font-size: 12px;
+                color: Theme.mute;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            Flickable {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                content-height: root.networks.length * 34px;
+                for n[i] in root.networks: Rectangle {
+                    y: i * 34px;
+                    height: 34px;
+                    width: parent.width;
+                    border-radius: 11px;
+                    background: n.in-use ? Theme.well : (row-ta.has-hover ? Theme.tile-2 : transparent);
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 18px;
+                            for b in 4: Rectangle {
+                                x: b * 5px;
+                                width: 3px;
+                                height: 4px + b * 3px;
+                                y: parent.height / 2 + 7px - self.height;
+                                border-radius: 1px;
+                                background: n.signal > b * 25 ? Theme.text : Theme.well.brighter(0.4);
+                            }
+                        }
+                        Text { text: n.ssid; font-family: Theme.font; font-size: 12.5px; font-weight: n.in-use ? 600 : 400; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                        if n.secured: VerticalLayout {
+                            alignment: center;
+                            Icon { d: Icons.lock; size: 12px; color: Theme.dim; }
+                        }
+                        if n.in-use: VerticalLayout {
+                            alignment: center;
+                            Icon { d: Icons.check; size: 14px; color: Theme.text; }
+                        }
+                    }
+                    row-ta := TouchArea { clicked => { root.connect(i); } }
+                }
+            }
+        }
+    }
+}
+
+component CalendarPage inherits Rectangle {
+    in property <string> title;
+    in property <[DayCell]> cells;
+    callback prev();
+    callback next();
+    callback today();
+
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 28px;
+            spacing: 6px;
+            Text { text: root.title; font-family: Theme.font; font-size: 16px; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+            Rectangle { }
+            Chip { text: "‹"; clicked => { root.prev(); } }
+            Chip { text: "Bugün"; clicked => { root.today(); } }
+            Chip { text: "›"; clicked => { root.next(); } }
+        }
+        Tile {
+            grid := Rectangle {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: parent.height - 20px;
+                property <length> cw: self.width / 7;
+                property <length> ch: (self.height - 22px) / 6;
+                for d[i] in ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"]: Text {
+                    x: i * grid.cw;
+                    y: 0;
+                    width: grid.cw;
+                    height: 18px;
+                    text: d;
+                    font-family: Theme.font;
+                    font-size: 10px;
+                    font-weight: 600;
+                    color: i >= 5 ? Theme.mute.darker(0.2) : Theme.mute;
+                    horizontal-alignment: center;
+                }
+                for c[i] in root.cells: Rectangle {
+                    x: Math.mod(i, 7) * grid.cw;
+                    y: 22px + Math.floor(i / 7) * grid.ch;
+                    width: grid.cw;
+                    height: grid.ch;
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: min(parent.width, parent.height) - 4px;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: c.today ? Theme.accent : transparent;
+                    }
+                    Text {
+                        text: c.label;
+                        font-family: Theme.font;
+                        font-size: 12px;
+                        font-weight: c.today ? 700 : 400;
+                        color: c.today ? Theme.ink : (c.current ? Theme.text : Theme.mute.darker(0.35));
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component AlertsPage inherits Rectangle {
+    in property <[AlertItem]> alerts;
+    callback dismiss(int);
+    callback clear();
+
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 28px;
+            Text {
+                text: root.alerts.length == 0 ? "Bildirim yok" : root.alerts.length + " bildirim";
+                font-family: Theme.font;
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            Rectangle { }
+            if root.alerts.length > 0: Chip { text: "Tümünü temizle"; clicked => { root.clear(); } }
+        }
+        Rectangle {
+            if root.alerts.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                HorizontalLayout { alignment: center; Icon { d: Icons.bell; size: 24px; color: Theme.mute; } }
+                Text { text: "Gelen bildirimler burada birikir"; font-family: Theme.font; font-size: 12px; color: Theme.mute; horizontal-alignment: center; }
+            }
+            Flickable {
+                content-height: root.alerts.length * 66px;
+                for a[i] in root.alerts: Tile {
+                    y: i * 66px;
+                    height: 58px;
+                    width: parent.width;
+                    border-radius: 16px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: a.app; font-family: Theme.font; font-size: 10px; color: Theme.mute; overflow: elide; }
+                                Text { text: a.time; font-family: Theme.font; font-size: 10px; color: Theme.mute; horizontal-alignment: right; }
+                            }
+                            Text { text: a.summary; font-family: Theme.font; font-size: 12.5px; font-weight: 600; color: Theme.text; overflow: elide; }
+                            Text { text: a.body; font-family: Theme.font; font-size: 11px; color: Theme.dim; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 13px;
+                                background: xta.has-hover ? Theme.well : transparent;
+                                Icon { x: 6px; y: 6px; d: Icons.close; size: 14px; color: Theme.dim; }
+                                xta := TouchArea { clicked => { root.dismiss(i); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+    Caption { text: root.title; }
+    @children
+}
+
+component SettingsPage inherits Rectangle {
+    in property <[ChipItem]> themes;
+    in property <[SwatchItem]> swatches;
+    in property <float> hue;
+    in property <float> bg-opacity;
+    in property <[ChipItem]> anims;
+    in property <bool> eyes-on;
+    in property <[ChipItem]> outputs;
+    in property <[ThumbItem]> thumbs;
+    in property <string> wall-status;
+    in property <string> wall-mode;
+    in property <string> wall-transition;
+    in property <[ChipItem]> slideshow;
+    in property <[DisplayItem]> displays;
+    in property <bool> has-kbd;
+    in property <float> kbd;
+    in property <string> version;
+    callback theme(int);
+    callback swatch(int);
+    callback set-hue(float);
+    callback set-opacity(float);
+    callback anim(int);
+    callback toggle-eyes();
+    callback output(int);
+    callback wall-select(int);
+    callback wall-browse();
+    callback wall-mode-next();
+    callback wall-transition-next();
+    callback set-slideshow(int);
+    callback display(int, float);
+    callback set-kbd(float);
+
+    Flickable {
+        content-height: col.preferred-height + 8px;
+        col := VerticalLayout {
+            width: root.width - 4px;
+            spacing: 16px;
+            padding-right: 4px;
+            Section {
+                title: "TEMA";
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for t[i] in root.themes: Chip { text: t.label; active: t.active; clicked => { root.theme(i); } }
+                }
+            }
+            Section {
+                title: "VURGU RENGİ";
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for s[i] in root.swatches: Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: s.color;
+                        border-width: s.active ? 2px : 0px;
+                        border-color: Theme.text;
+                        TouchArea { clicked => { root.swatch(i); } }
+                    }
+                }
+                HSlider { value: root.hue; caption: "Ton"; changed(v) => { root.set-hue(v); } }
+                HSlider { value: root.bg-opacity; caption: "Opaklık"; changed(v) => { root.set-opacity(v); } }
+            }
+            Section {
+                title: "ANİMASYON";
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for t[i] in root.anims: Chip { text: t.label; active: t.active; clicked => { root.anim(i); } }
+                    Chip { text: root.eyes-on ? "Yengeç gözleri: açık" : "Yengeç gözleri: kapalı"; active: root.eyes-on; clicked => { root.toggle-eyes(); } }
+                }
+            }
+            Section {
+                title: "MONİTÖR";
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for t[i] in root.outputs: Chip { text: t.label; active: t.active; clicked => { root.output(i); } }
+                }
+            }
+            Section {
+                title: root.wall-status == "" ? "DUVAR KAĞIDI" : "DUVAR KAĞIDI · " + root.wall-status;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    height: 54px;
+                    for t[i] in root.thumbs: Rectangle {
+                        width: 88px;
+                        height: 50px;
+                        border-radius: 10px;
+                        background: Theme.well;
+                        border-width: t.active ? 2px : 0px;
+                        border-color: Theme.text;
+                        Image {
+                            x: 2px;
+                            y: 2px;
+                            width: parent.width - 4px;
+                            height: parent.height - 4px;
+                            source: t.img;
+                            image-fit: cover;
+                        }
+                        TouchArea { clicked => { root.wall-select(i); } }
+                    }
+                    Rectangle {
+                        width: 70px;
+                        height: 50px;
+                        border-radius: 10px;
+                        background: bta.has-hover ? Theme.well : Theme.tile-2;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            HorizontalLayout { alignment: center; Icon { d: Icons.folder; size: 15px; color: Theme.dim; } }
+                            Text { text: "Gözat…"; font-family: Theme.font; font-size: 10px; color: Theme.dim; horizontal-alignment: center; }
+                        }
+                        bta := TouchArea { clicked => { root.wall-browse(); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Chip { text: "Yerleşim: " + root.wall-mode; clicked => { root.wall-mode-next(); } }
+                    Chip { text: "Geçiş: " + root.wall-transition; clicked => { root.wall-transition-next(); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Slayt"; font-family: Theme.font; font-size: 11px; color: Theme.dim; vertical-alignment: center; }
+                    for t[i] in root.slideshow: Chip { text: t.label; active: t.active; clicked => { root.set-slideshow(i); } }
+                }
+            }
+            if root.displays.length > 0 || root.has-kbd: Section {
+                title: "EKRANLAR";
+                for d[i] in root.displays: HSlider {
+                    value: d.value;
+                    caption: d.name;
+                    icon: Icons.monitor;
+                    changed(v) => { root.display(i, v); }
+                }
+                if root.has-kbd: HSlider { value: root.kbd; caption: "Klavye ışığı"; icon: Icons.keyboard; changed(v) => { root.set-kbd(v); } }
+            }
+            Section {
+                title: "HAKKINDA";
+                Text {
+                    text: "BarCrab " + root.version + "  ·  Arayüz Slint ile yapıldı (slint.dev)";
+                    font-family: Theme.font;
+                    font-size: 11px;
+                    color: Theme.dim;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Crab limbs (outside the shell)
+// ---------------------------------------------------------------------------------------
+
+component Claw inherits Rectangle {
+    // Two hooked jaws closing on the top of a pill. 60×34 box; the pill's top edge sits at
+    // y = 12 between x = 8 and x = 52; the arm attaches at (30, 0).
+    width: 60px;
+    height: 34px;
+    Path {
+        width: 60px;
+        height: 34px;
+        viewbox-width: 60;
+        viewbox-height: 34;
+        commands: "M27 2Q8 2 4 16Q3 25 12 29Q9 20 13 14Q17 9 27 9ZM33 2Q52 2 56 16Q57 25 48 29Q51 20 47 14Q43 9 33 9Z";
+        fill: Theme.claw;
+        stroke: Theme.bg;
+        stroke-width: 1px;
+    }
+    Rectangle {
+        x: 25px;
+        y: 0px;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: #4a4b53;
+        border-width: 1px;
+        border-color: Theme.bg;
+    }
+}
+
+component Leg inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> left;
+    in property <float> reveal;
+    callback clicked();
+    width: 120px;
+    height: 70px;
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 40px;
+        viewbox-width: 120;
+        viewbox-height: 40;
+        commands: root.left ? "M60 0L52 22L44 34" : "M60 0L68 22L76 34";
+        stroke: Theme.limb;
+        stroke-width: 4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+    pill := Rectangle {
+        x: (root.left ? 44px : 76px) - self.width / 2;
+        y: 30px + (1 - root.reveal) * -18px;
+        height: 28px;
+        width: txt.preferred-width + 24px;
+        border-radius: 14px;
+        background: root.active ? Theme.accent : (ta.has-hover ? Theme.well : Theme.tile-2);
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000066;
+        animate background { duration: 140ms; }
+        txt := Text {
+            text: root.label;
+            font-family: Theme.font;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.ink : Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        ta := TouchArea { clicked => { root.clicked(); } }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The Hub surface
+// ---------------------------------------------------------------------------------------
+
+export component Hub inherits Window {
+    background: transparent;
+    no-frame: true;
+
+    // geometry (logical px, from Rust)
+    in property <length> body-x: 80px;
+    in property <length> body-w: 520px;
+    in property <length> body-h: 380px;
+    in property <float> reveal: 1;
+    in property <HubPage> page: HubPage.main;
+
+    // header
+    in property <[WsItem]> workspaces;
+    in property <string> clock;
+    in property <string> date;
+    in property <int> unread;
+
+    // main page
+    in property <bool> media-active;
+    in property <string> media-title;
+    in property <string> media-artist;
+    in property <bool> media-playing;
+    in property <float> media-progress;
+    in property <string> media-elapsed;
+    in property <string> media-remaining;
+    in property <bool> has-art;
+    in property <image> art;
+    in property <color> glow: #4a2d17;
+    in property <bool> wifi-on;
+    in property <bool> bt-on;
+    in property <bool> dnd;
+    in property <bool> caffeine-on;
+    in property <string> caffeine-label;
+    in property <bool> timer-active;
+    in property <string> timer-label;
+    in property <string> timer-kind;
+    in property <float> timer-progress;
+    in property <int> clip-count;
+    in property <bool> mic-muted;
+    in property <string> sink-label;
+    in property <[TrayEntry]> tray;
+    in property <string> telemetry;
+
+    // claws
+    in property <bool> audio-available: true;
+    in property <float> volume;
+    in property <bool> muted;
+    in property <bool> has-brightness;
+    in property <float> brightness;
+
+    // network page
+    in property <bool> nm-available;
+    in property <string> net-name;
+    in property <string> net-sub;
+    in property <string> net-speed;
+    in property <bool> net-connected;
+    in property <[WifiItem]> networks;
+
+    // calendar page
+    in property <string> cal-title;
+    in property <[DayCell]> cal-cells;
+
+    // alerts page
+    in property <[AlertItem]> alerts;
+
+    // settings page
+    in property <[ChipItem]> themes;
+    in property <[SwatchItem]> swatches;
+    in property <float> hue;
+    in property <float> bg-opacity;
+    in property <[ChipItem]> anims;
+    in property <bool> eyes-on;
+    in property <[ChipItem]> outputs;
+    in property <[ThumbItem]> thumbs;
+    in property <string> wall-status;
+    in property <string> wall-mode;
+    in property <string> wall-transition;
+    in property <[ChipItem]> slideshow;
+    in property <[DisplayItem]> displays;
+    in property <bool> has-kbd;
+    in property <float> kbd;
+    in property <string> version;
+
+    // header / navigation
+    callback workspace(int);
+    callback open-page(HubPage);
+    // main page
+    callback media-prev();
+    callback media-toggle();
+    callback media-next();
+    callback seek(float, bool);
+    callback toggle-wifi();
+    callback toggle-bt();
+    callback toggle-dnd();
+    callback toggle-caffeine();
+    callback toggle-timer();
+    callback open-clipboard();
+    callback open-power();
+    callback toggle-mic();
+    callback cycle-sink();
+    callback tray-click(int, bool, length, length);
+    // claws
+    callback set-volume(float);
+    callback toggle-mute();
+    callback set-brightness(float);
+    // network
+    callback wifi-rescan();
+    callback wifi-connect(int);
+    // calendar
+    callback cal-prev();
+    callback cal-next();
+    callback cal-today();
+    // alerts
+    callback alert-dismiss(int);
+    callback alerts-clear();
+    // settings
+    callback theme(int);
+    callback swatch(int);
+    callback set-hue(float);
+    callback set-bg-opacity(float);
+    callback anim(int);
+    callback toggle-eyes();
+    callback output(int);
+    callback wall-select(int);
+    callback wall-browse();
+    callback wall-mode-next();
+    callback wall-transition-next();
+    callback set-slideshow(int);
+    callback display(int, float);
+    callback set-kbd(float);
+
+    property <length> pad: 18px;
+    property <length> content-x: root.body-x + root.pad;
+    property <length> content-w: root.body-w - 2 * root.pad;
+    property <length> content-y: 58px;
+    property <length> content-h: root.body-h - root.content-y - 26px;
+    property <float> inner: clamp((root.reveal - 0.35) / 0.65, 0, 1);
+    property <float> limbs: clamp((root.reveal - 0.55) / 0.45, 0, 1);
+
+    // ---------- header ----------
+    header := Rectangle {
+        x: root.content-x;
+        y: 0;
+        width: root.content-w;
+        height: 56px;
+        opacity: root.inner;
+
+        // left: workspaces, or ‹ back on pages
+        if root.page == HubPage.main: HorizontalLayout {
+            x: 0;
+            height: parent.height;
+            spacing: 6px;
+            alignment: start;
+            for w[i] in root.workspaces: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: w.active ? 26px : 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: w.active ? Theme.accent : (wta.has-hover ? Theme.well : Theme.tile-2);
+                    Text {
+                        text: w.label;
+                        font-family: Theme.font;
+                        font-size: 11.5px;
+                        font-weight: w.active ? 700 : 400;
+                        color: w.active ? Theme.ink : (w.occupied ? #c9c9d0 : Theme.mute);
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    wta := TouchArea { clicked => { root.workspace(i); } }
+                }
+            }
+        }
+        if root.page != HubPage.main: Rectangle {
+            x: 0;
+            y: (parent.height - 30px) / 2;
+            width: back-row.preferred-width + 16px;
+            height: 30px;
+            border-radius: 15px;
+            background: back-ta.has-hover ? Theme.tile-2 : transparent;
+            back-row := HorizontalLayout {
+                padding-left: 6px;
+                spacing: 6px;
+                VerticalLayout { alignment: center; Icon { d: Icons.chevron-left; size: 14px; color: Theme.text; } }
+                Text {
+                    text: root.page == HubPage.network ? "Ağ" : root.page == HubPage.calendar ? "Takvim" : root.page == HubPage.alerts ? "Bildirimler" : "Ayarlar";
+                    font-family: Theme.font;
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+            back-ta := TouchArea { clicked => { root.open-page(HubPage.main); } }
+        }
+
+        // right: bell, gear, clock
+        HorizontalLayout {
+            x: parent.width - self.width;
+            height: parent.height;
+            spacing: 12px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: root.page == HubPage.alerts ? Theme.accent : (bell-ta.has-hover ? Theme.well : Theme.tile-2);
+                    Icon { x: 7px; y: 7px; d: Icons.bell; color: root.page == HubPage.alerts ? Theme.ink : #c9c9d0; }
+                    if root.unread > 0: Rectangle {
+                        x: parent.width - 12px;
+                        y: -3px;
+                        width: max(15px, badge.preferred-width + 8px);
+                        height: 15px;
+                        border-radius: 7.5px;
+                        background: Theme.accent;
+                        border-width: 1.5px;
+                        border-color: Theme.bg;
+                        badge := Text {
+                            text: root.unread > 9 ? "9+" : "\{root.unread}";
+                            font-family: Theme.font;
+                            font-size: 9px;
+                            font-weight: 700;
+                            color: Theme.ink;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    bell-ta := TouchArea { clicked => { root.open-page(root.page == HubPage.alerts ? HubPage.main : HubPage.alerts); } }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: root.page == HubPage.settings ? Theme.accent : (gear-ta.has-hover ? Theme.well : Theme.tile-2);
+                    Icon { x: 7px; y: 7px; d: Icons.gear; color: root.page == HubPage.settings ? Theme.ink : #c9c9d0; }
+                    gear-ta := TouchArea { clicked => { root.open-page(root.page == HubPage.settings ? HubPage.main : HubPage.settings); } }
+                }
+            }
+            Rectangle {
+                width: clock-txt.preferred-width + 8px;
+                clock-txt := Text {
+                    text: root.clock;
+                    font-family: Theme.font;
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                TouchArea { clicked => { root.open-page(root.page == HubPage.calendar ? HubPage.main : HubPage.calendar); } }
+            }
+        }
+    }
+
+    // ---------- content ----------
+    content := Rectangle {
+        x: root.content-x;
+        y: root.content-y + (1 - root.inner) * 10px;
+        width: root.content-w;
+        height: root.content-h;
+        opacity: root.inner;
+
+        if root.page == HubPage.main: MainPage {
+            width: parent.width;
+            height: parent.height;
+            media-active: root.media-active;
+            media-title: root.media-title;
+            media-artist: root.media-artist;
+            media-playing: root.media-playing;
+            media-progress: root.media-progress;
+            media-elapsed: root.media-elapsed;
+            media-remaining: root.media-remaining;
+            has-art: root.has-art;
+            art: root.art;
+            glow: root.glow;
+            wifi-on: root.wifi-on;
+            bt-on: root.bt-on;
+            dnd: root.dnd;
+            caffeine-on: root.caffeine-on;
+            caffeine-label: root.caffeine-label;
+            timer-active: root.timer-active;
+            timer-label: root.timer-label;
+            timer-kind: root.timer-kind;
+            timer-progress: root.timer-progress;
+            clip-count: root.clip-count;
+            mic-muted: root.mic-muted;
+            sink-label: root.sink-label;
+            tray: root.tray;
+            telemetry: root.telemetry;
+            media-prev => { root.media-prev(); }
+            media-toggle => { root.media-toggle(); }
+            media-next => { root.media-next(); }
+            seek(f, c) => { root.seek(f, c); }
+            toggle-wifi => { root.toggle-wifi(); }
+            toggle-bt => { root.toggle-bt(); }
+            toggle-dnd => { root.toggle-dnd(); }
+            toggle-caffeine => { root.toggle-caffeine(); }
+            toggle-timer => { root.toggle-timer(); }
+            open-clipboard => { root.open-clipboard(); }
+            open-power => { root.open-power(); }
+            toggle-mic => { root.toggle-mic(); }
+            cycle-sink => { root.cycle-sink(); }
+            tray-click(i, r, x, y) => { root.tray-click(i, r, x, y); }
+        }
+        if root.page == HubPage.network: NetworkPage {
+            width: parent.width;
+            height: parent.height;
+            available: root.nm-available;
+            name: root.net-name;
+            sub: root.net-sub;
+            speed: root.net-speed;
+            connected: root.net-connected;
+            wifi-on: root.wifi-on;
+            bt-on: root.bt-on;
+            networks: root.networks;
+            toggle-wifi => { root.toggle-wifi(); }
+            toggle-bt => { root.toggle-bt(); }
+            rescan => { root.wifi-rescan(); }
+            connect(i) => { root.wifi-connect(i); }
+        }
+        if root.page == HubPage.calendar: CalendarPage {
+            width: parent.width;
+            height: parent.height;
+            title: root.cal-title;
+            cells: root.cal-cells;
+            prev => { root.cal-prev(); }
+            next => { root.cal-next(); }
+            today => { root.cal-today(); }
+        }
+        if root.page == HubPage.alerts: AlertsPage {
+            width: parent.width;
+            height: parent.height;
+            alerts: root.alerts;
+            dismiss(i) => { root.alert-dismiss(i); }
+            clear => { root.alerts-clear(); }
+        }
+        if root.page == HubPage.settings: SettingsPage {
+            width: parent.width;
+            height: parent.height;
+            themes: root.themes;
+            swatches: root.swatches;
+            hue: root.hue;
+            bg-opacity: root.bg-opacity;
+            anims: root.anims;
+            eyes-on: root.eyes-on;
+            outputs: root.outputs;
+            thumbs: root.thumbs;
+            wall-status: root.wall-status;
+            wall-mode: root.wall-mode;
+            wall-transition: root.wall-transition;
+            slideshow: root.slideshow;
+            displays: root.displays;
+            has-kbd: root.has-kbd;
+            kbd: root.kbd;
+            version: root.version;
+            theme(i) => { root.theme(i); }
+            swatch(i) => { root.swatch(i); }
+            set-hue(v) => { root.set-hue(v); }
+            set-opacity(v) => { root.set-bg-opacity(v); }
+            anim(i) => { root.anim(i); }
+            toggle-eyes => { root.toggle-eyes(); }
+            output(i) => { root.output(i); }
+            wall-select(i) => { root.wall-select(i); }
+            wall-browse => { root.wall-browse(); }
+            wall-mode-next => { root.wall-mode-next(); }
+            wall-transition-next => { root.wall-transition-next(); }
+            set-slideshow(i) => { root.set-slideshow(i); }
+            display(i, v) => { root.display(i, v); }
+            set-kbd(v) => { root.set-kbd(v); }
+        }
+    }
+
+    // ---------- arms + claws holding the pills (C) ----------
+    property <length> pill-w: 44px;
+    property <length> pill-h: 196px;
+    property <length> pill-y: 116px + (1 - root.limbs) * -60px;
+    property <length> left-pill-x: root.body-x - 66px;
+    property <length> right-pill-x: root.body-x + root.body-w + 22px;
+
+    Rectangle {
+        opacity: root.limbs;
+        // left arm: shoulder on the shell side → elbow → claw
+        Path {
+            x: root.body-x - 60px;
+            y: 50px;
+            width: 64px;
+            height: root.pill-y - 50px - 4px;
+            viewbox-width: 64;
+            viewbox-height: (root.pill-y - 50px - 4px) / 1px;
+            commands: "M62 14Q22 14 16 " + ((root.pill-y - 50px - 4px) / 1px - 8);
+            stroke: Theme.limb;
+            stroke-width: 10px;
+            stroke-line-cap: round;
+            fill: transparent;
+        }
+        Rectangle { x: root.body-x - 2px - 7px; y: 50px + 14px - 7px; width: 14px; height: 14px; border-radius: 7px; background: #2a2b31; }
+        // right arm (mirrored)
+        Path {
+            x: root.body-x + root.body-w - 4px;
+            y: 50px;
+            width: 64px;
+            height: root.pill-y - 50px - 4px;
+            viewbox-width: 64;
+            viewbox-height: (root.pill-y - 50px - 4px) / 1px;
+            commands: "M2 14Q42 14 48 " + ((root.pill-y - 50px - 4px) / 1px - 8);
+            stroke: Theme.limb;
+            stroke-width: 10px;
+            stroke-line-cap: round;
+            fill: transparent;
+        }
+        Rectangle { x: root.body-x + root.body-w + 2px - 7px; y: 50px + 14px - 7px; width: 14px; height: 14px; border-radius: 7px; background: #2a2b31; }
+
+        VPill {
+            x: root.left-pill-x;
+            y: root.pill-y;
+            width: root.pill-w;
+            height: root.pill-h;
+            enabled: root.audio-available;
+            value: root.muted ? 0 : root.volume;
+            icon: root.muted ? Icons.speaker-off : Icons.speaker;
+            caption: root.audio-available ? (root.muted ? "Sessiz" : "\{Math.round(root.volume * 100)}") : "—";
+            changed(v) => { root.set-volume(v); }
+            icon-clicked => { root.toggle-mute(); }
+        }
+        Claw { x: root.left-pill-x + root.pill-w / 2 - 30px; y: root.pill-y - 12px; }
+
+        VPill {
+            x: root.right-pill-x;
+            y: root.pill-y;
+            width: root.pill-w;
+            height: root.pill-h;
+            enabled: root.has-brightness;
+            value: root.brightness;
+            icon: Icons.sun;
+            caption: root.has-brightness ? "\{Math.round(root.brightness * 100)}" : "—";
+            changed(v) => { root.set-brightness(v); }
+        }
+        Claw { x: root.right-pill-x + root.pill-w / 2 - 30px; y: root.pill-y - 12px; }
+    }
+
+    // ---------- legs with the page tabs (C) ----------
+    Rectangle {
+        opacity: root.limbs;
+        Leg {
+            x: root.body-x + root.body-w * 0.24 - 60px;
+            y: root.body-h - 14px;
+            left: true;
+            reveal: root.limbs;
+            label: "Ağ";
+            active: root.page == HubPage.network;
+            clicked => { root.open-page(root.page == HubPage.network ? HubPage.main : HubPage.network); }
+        }
+        Leg {
+            x: root.body-x + root.body-w * 0.40 - 60px;
+            y: root.body-h - 6px;
+            left: true;
+            reveal: root.limbs;
+            label: "Takvim";
+            active: root.page == HubPage.calendar;
+            clicked => { root.open-page(root.page == HubPage.calendar ? HubPage.main : HubPage.calendar); }
+        }
+        Leg {
+            x: root.body-x + root.body-w * 0.60 - 60px;
+            y: root.body-h - 6px;
+            left: false;
+            reveal: root.limbs;
+            label: root.unread > 0 ? "Bildirim · " + root.unread : "Bildirim";
+            active: root.page == HubPage.alerts;
+            clicked => { root.open-page(root.page == HubPage.alerts ? HubPage.main : HubPage.alerts); }
+        }
+        Leg {
+            x: root.body-x + root.body-w * 0.76 - 60px;
+            y: root.body-h - 14px;
+            left: false;
+            reveal: root.limbs;
+            label: "Ayarlar";
+            active: root.page == HubPage.settings;
+            clicked => { root.open-page(root.page == HubPage.settings ? HubPage.main : HubPage.settings); }
+        }
+    }
+}

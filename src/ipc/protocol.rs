@@ -144,6 +144,14 @@ pub enum ControlRequest {
     Chameleon {
         action: SwitchAction,
     },
+    /// Built-in wallpaper engine: `set <path>`, `next`, `prev`, `random`,
+    /// `mode <fill|fit|center|tile>`, `transition <grow|fade|wipe|none>`,
+    /// `slideshow <minutes>`, `engine <builtin|external>`.
+    Wallpaper {
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -205,6 +213,10 @@ mod tests {
             },
             ControlRequest::Chameleon {
                 action: SwitchAction::Toggle,
+            },
+            ControlRequest::Wallpaper {
+                action: "set".into(),
+                value: Some("/tmp/a.png".into()),
             },
         ];
 

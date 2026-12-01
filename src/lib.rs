@@ -20,4 +20,7 @@ pub mod physics;
 pub mod render;
 pub mod state;
 pub mod telemetry;
+pub mod traymenu;
+pub mod ui;
+pub mod wallengine;
 pub mod wallpaper;

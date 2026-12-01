@@ -4,11 +4,36 @@
 
 ## Core Philosophy & Performance
 
-- **Low Memory (hard budget `< 100 MB` RSS, typically `~15–35 MB` at 2x HiDPI):** Pure software rendering to `wl_shm` buffers via `tiny-skia` + `cosmic-text`. No GTK, Qt, Iced, Slint, Electron, OpenGL, or Vulkan GPU contexts.
+- **Low Memory (hard budget `< 100 MB` RSS):** About 25–50 MB at 2x HiDPI, and about 60–75 MB with the Hub open while the built-in wallpaper engine is showing a picture. Everything is drawn in software into `wl_shm` buffers:
+  - `tiny-skia` + `cosmic-text` draw the notch, shell and crab eyes.
+  - The Hub's widgets are drawn by [Slint](https://slint.dev) using its **CPU software renderer**.
+  - No GTK, Qt, Electron, OpenGL, Vulkan or GPU context is used.
 - **`0.0%` Idle CPU & Zero Idle Redraw:** Strictly event-driven on a single-threaded `calloop` main loop. Wayland `wl_surface.frame` callbacks are requested **only** while a spring animation, blink, or live audio spectrum is active and stop the exact millisecond motion settles.
 - **Dynamic Input Masking (`wl_region`) & True Click-Through Dodge:** Transparent margins and vacated screen areas pass clicks directly through to underlying windows on every frame.
 - **Accurate Damage Tracking:** Submits tight `wl_surface.damage_buffer` regions covering only the animated silhouette, with full pixel-clipped text rendering for zero ghost trails.
 - **Spring Physics Motion:** Every width/height morph, horizontal dodge slide, corner radius & concave Bézier wing transition, eye gaze follow, audio bar, opacity cross-fade, progress bar, and OSD pill is driven by a sub-stepped damped harmonic oscillator (`snappy`, `smooth`, `bouncy`, or custom `stiffness`/`damping`).
+
+## What's New in v0.1.9 — the Shell Update
+
+- **New Hub, "A + C" design:** The Hub now looks like a crab shell: the bottom edge is scalloped and two arms hold slider pills, volume on the left and brightness on the right. Four legs hang below the shell as the page tabs: **Ağ**, **Takvim**, **Bildirim** and **Ayarlar**. Inside the shell is a bento card grid:
+  - **Media:** cover art, a glow taken from the cover, and a scrub bar.
+  - **Quick toggles:** Wi‑Fi, Bluetooth, Do Not Disturb, Caffeine.
+  - **Pomodoro ring.**
+  - **Small buttons:** Clipboard, Power, Mic, Output.
+  - **Footer:** tray icons and telemetry.
+
+  The Hub is written in [Slint](https://slint.dev)'s `.slint` language (`ui/`) and drawn on the CPU with the Inter font built in. The shell and eyes still morph out of the compact notch.
+- **Tray right-click menus:** BarCrab includes its own `com.canonical.dbusmenu` client, so menus from Electron, Qt and libappindicator apps (Discord, Telegram, Steam, Clash Verge…) open inside the notch:
+  - Checkboxes, radio items, separators, disabled items and shortcut labels all work.
+  - Submenus open as a page, with ‹ to go back.
+  - Keyboard: ↑ ↓ Enter Esc.
+- **Built-in wallpaper engine (`[wallpaper] engine = "builtin"`):** BarCrab draws the wallpaper itself on a background layer on every monitor, so swww, hyprpaper and swaybg are not needed:
+  - Decodes PNG (streamed) and JPEG.
+  - Placement: fill, fit, center or tile.
+  - Transitions: **grow** (a circle opening from under the notch), **fade**, **wipe** or none.
+  - Slideshow and `barcrab ctl wallpaper …`.
+  - Images are decoded in a short-lived helper process. Once a transition ends, the engine uses 0 % CPU.
+- **Dodge return:** When the notch dodges aside, it slides back after `dodge_return_secs` (default 8 s). A faint countdown hairline shows the remaining time. The countdown pauses while the cursor is over the notch or over the spot it would return to.
 
 ## What's New in v0.1.8 — the Crab Update
 
@@ -65,27 +90,27 @@
 - **Real-Time Audio-Reactive Equalizer:** Lightweight pure-Rust 5-band Goertzel DFT streaming `@DEFAULT_MONITOR@` via `parec` / `pw-record` (zero extra crates, zero events/redraws while silent, automatic reconnect on output sink switch, graceful MPRIS fallback).
 - **Native Wayland System Tray (`StatusNotifierWatcher` / SNI):** Pure-`zbus` system tray host & co-host decoding both `IconPixmap` (ARGB32) and theme PNG icons (capped to `24×24`, `< 50 KB` total) with left-click (`Activate`), right-click (`ContextMenu`), middle-click (`SecondaryActivate`), compact notch icons, and an interactive **Tray** strip with hover tooltips in the Hub.
 - **Interactive D-Bus Notification Daemon & History:** Built-in `org.freedesktop.Notifications` server over lightweight `zbus` (`async-io`, no `tokio`). Hover pauses auto-dismiss; left-click activates/dismisses; right-click dismisses immediately. All incoming notifications are automatically archived into the **Alerts** history tab (even while DND suppresses popups). Gracefully steps aside with a clear warning if another daemon (`mako`, `dunst`, `swaync`) already owns the name.
-- **Expanded Control Hub (`Controls` | `Network` | `Calendar` | `Alerts` | `Settings` Tabs):** Hover (configurable dwell delay) or click to smoothly expand:
-  - **Controls Tab:**
-    - **Quick Tools Row:** One-click tiles: **Caffeine**, **Pomodoro**, **Clipboard** and **Power**.
-    - **MPRIS2 Media Player:**
-      - Album art with an ambient glow from the cover's dominant color.
-      - Track title and artist; Prev / Play-Pause / Next buttons.
-      - A drag-to-seek scrubber with a time bubble and elapsed/remaining labels.
-    - **Audio Control:** Interactive volume slider, mute toggle, **microphone mute** button, **output sink switcher** (Speakers ↔ Headphones), and mouse wheel scroll anywhere on the notch (reactive `pactl subscribe`, zero polling).
-    - **Internal Display Brightness:** Auto-detected `/sys/class/backlight/*` with `inotify` watching and rootless `logind` (`org.freedesktop.login1.Session.SetBrightness`) + `brightnessctl` fallback.
-    - **External Monitor Brightness (`ddcutil`):** Dedicated single-threaded async worker with non-blocking startup discovery, per-bus `150 ms` debounce & value coalescing, optimistic spring UI updates, and zero overlapping I2C calls.
-    - **Keyboard Backlight:** Supports `org.freedesktop.UPower.KbdBacklight` signals + `/sys/class/leds/*kbd_backlight*` (`inotify` + `logind`/`brightnessctl`), rendering discrete illuminated blocks for multi-step hardware controllers (`0..=3`, etc.).
-    - **Live Telemetry, Network Speed & System Tray Strip:** CPU `%`, RAM usage/total, live `↓/↑` network speed (`/proc/net/dev`), active network badge, native SNI **Tray** icons with hover tooltips, battery %, active window, and full date.
-  - **Network Tab (On-Demand, Zero Idle Polling):**
-    - Active Wi-Fi/Ethernet interface, IPv4 address, live `↓/↑` throughput, **Wi-Fi** & **Bluetooth** radio toggles, **Rescan** button, and clickable Wi-Fi network list via `nmcli`.
-  - **Calendar Tab:**
-    - Interactive Monday-first monthly calendar (`Mo–Su`) with `<`, `Today`, `>` month navigation, ISO week number subtitle, and highlighted current day. Clicking the Hub header clock jumps straight to the Calendar tab.
-  - **Alerts Tab (Notification History):**
-    - Paged notification archive (`max_history` configurable, default `30`) recording incoming notifications even while DND is active, with urgency hairlines, timestamps, per-item dismiss (`×`), **Clear All**, and an unread dot/counter badge in the compact notch and tab bar.
-  - **Settings Tab (Built-in Live Appearance, Monitor & Wallpaper Panel):**
-    - One-click minimalist theme presets (`Obsidian`, `Carbon`, `Frost`, `Sand`, `Sage`), curated restrained accent swatches, live **Tint (Hue)** slider, **Surface Opacity** slider, **Motion** feel switcher (`Snappy`, `Smooth`, `Bouncy`), **Live Monitor Selector** (`Auto` / `eDP-1` / `DP-1` / `HDMI-A-1` — rebinds instantly without restart!), and **Eyes On/Off** toggle — all auto-saved to `config.toml`.
-    - Direct **Wallpaper Picker** scanning `~/Pictures/Wallpapers` + native file chooser (`Browse`) and instant non-blocking apply via `swww`, `awww`, `hyprpaper`, `swaybg`, or custom command.
+- **Expanded Hub (crab shell, Slint):** Hover (configurable dwell delay) or click to expand.
+  - **Main page:** Bento grid:
+    - MPRIS media card with album art, ambient glow and drag-to-seek.
+    - Wi‑Fi / Bluetooth / DND / Caffeine toggles and a Pomodoro ring.
+    - Clipboard / Power / Mic mute / output switcher buttons.
+    - Tray icons with left click, and right click for the DBusMenu.
+    - Live CPU · RAM · ↓↑ · battery line.
+  - **Claws:**
+    - The left claw holds the **volume** pill: drag, scroll, or click the speaker to mute.
+    - The right claw holds the **brightness** pill: internal backlight through `logind`/`brightnessctl`, or the first DDC/CI monitor.
+  - **Legs (pages):**
+    - **Ağ (Network):** connection card, Wi‑Fi/Bluetooth toggles, rescan, and a clickable `nmcli` network list.
+    - **Takvim (Calendar):** Monday-first month grid with ‹ Bugün ›.
+    - **Bildirim (Alerts):** scrollable notification history with dismiss and clear-all.
+    - **Ayarlar (Settings):**
+      - Theme presets, accent swatches, hue and opacity.
+      - Animation feel and crab eyes on/off.
+      - Monitor (auto / connector / follow focus / all).
+      - Wallpaper thumbnails, placement, transition, slideshow and folder browser.
+      - DDC/CI monitors and keyboard backlight.
+  - **Header:** The bell, settings button and clock also open pages.
 - **Transient OSD Morphs:** Automatic smooth horizontal OSD pills for volume, internal display brightness, external DDC/CI displays, and keyboard backlight.
 - **Built-in Local Control IPC (`barcrab ctl`):** Bind compositor keys directly to `barcrab` via `$XDG_RUNTIME_DIR/barcrab.sock` with zero racy shell scripts.
 - **Live Hot-Reload:** Edit `~/.config/barcrab/config.toml` (or adjust in the built-in Settings tab) and watch colors, monitor binding, geometry, and spring physics morph live.
@@ -111,10 +136,15 @@ src/
 ├── telemetry.rs            # Lightweight `/proc/stat`, `/proc/meminfo`, `/proc/net/dev`, battery
 ├── audio.rs                # Event-driven `pactl subscribe` + 5-band Goertzel real audio spectrum worker
 ├── network.rs              # On-demand `nmcli` / `bluetoothctl` / `rfkill` worker
-├── wallpaper.rs            # Lazy folder scan, native file picker, `swww`/`hyprpaper`/`swaybg`
+├── wallpaper.rs            # Folder scan, native file picker, external `swww`/`hyprpaper`/`swaybg`
+├── wallengine/             # Built-in wallpaper engine: streaming PNG/JPEG decode, in-place transitions
+├── app_wallpaper.rs        # Background layer surface per monitor, double-buffered transitions, slideshow
+├── traymenu.rs             # Open tray menu state (pages, selection, scrolling)
+├── ui/                     # Slint Hub host (software renderer, pointer forwarding, state sync)
 ├── ipc/                    # Non-blocking Unix socket server inside `calloop` + protocol
 ├── compositor/             # Auto-detecting `CompositorBackend` (Niri, Hyprland + cursor tracking, generic)
 ├── brightness/             # Internal sysfs, async debounced `ddcutil`, keyboard backlight
+├── dbus/menu.rs            # From-scratch com.canonical.dbusmenu client
 ├── dbus/                   # Single-thread `zbus`/`async-io` Notifications, MPRIS2, SNI System Tray, UPower, logind
 └── render/                 # Notch shell, crab arms/pincers (`crab.rs`), Spotlight mouth (`launcher.rs`), widgets
 ```
@@ -128,7 +158,7 @@ src/
 sudo pacman -S --needed pkgconf wayland libxkbcommon fontconfig
 
 # Optional runtime tools (gracefully degraded if absent)
-sudo pacman -S --needed ddcutil brightnessctl libpulse networkmanager bluez-utils swww curl wl-clipboard
+sudo pacman -S --needed ddcutil brightnessctl libpulse networkmanager bluez-utils curl wl-clipboard   # swww/hyprpaper only for engine = "external"
 ```
 
 ### Build from Source
@@ -281,6 +311,9 @@ barcrab ctl timer               pomodoro | break | 10m | 90s | stop | toggle
 barcrab ctl power               lock | suspend | logout | reboot | shutdown   # opens the 2-step menu
 barcrab ctl clipboard           show | list | clear
 barcrab ctl chameleon           toggle | on | off
+barcrab ctl wallpaper           PATH | next | prev | random
+barcrab ctl wallpaper           mode fill|fit|center|tile | transition grow|fade|wipe|none
+barcrab ctl wallpaper           slideshow 30 | engine builtin|external
 barcrab ctl poke
 barcrab ctl dnd                 toggle | on | off
 barcrab ctl reload
@@ -293,12 +326,13 @@ On first launch, BarCrab automatically creates `~/.config/barcrab/config.toml` (
 
 Key sections (`config.toml`):
 - `[appearance]` — RGBA hex colors, font family/size, bottom corner radius, concave wing curve size.
-- `[geometry]` — Dimensions for the compact, expanded hub, notification, OSD and Spotlight (`launcher_width`) states; `exclusive_zone`, `layer`, target `output` (connector name, `"follow"` or `"all"`), `dodge_mode` (`"away_and_center"` | `"cycle"`), `dodge_edge_padding`, and hover dwell/close timings.
+- `[geometry]` — Dimensions for the compact, expanded hub, notification, OSD and Spotlight (`launcher_width`) states; `exclusive_zone`, `layer`, target `output` (connector name, `"follow"` or `"all"`), `dodge_mode` (`"away_and_center"` | `"cycle"`), `dodge_edge_padding`, `dodge_return_secs`, and hover dwell/close timings.
 - `[animation]` — `preset` (`"snappy"`, `"smooth"`, `"bouncy"`) plus optional custom `stiffness` and `damping`.
 - `[notifications]` — Enable/disable daemon, default timeout, `max_body_lines`, `max_history` (default `30`), urgency colors, and `dnd_on_startup`.
 - `[brightness]` — Internal backlight toggle/override, `ddcutil` debounce (`150 ms`), step size, extra flags (`--noverify`, `--sleep-multiplier`), manual `[[brightness.external_displays]]`, and keyboard backlight settings.
 - `[companion]` — Concept D crab eyes (`enabled`, `track_cursor`, `blink`, `ask_questions`, `question_interval_secs`).
 - `[tools]` — `clipboard`, `pomodoro_minutes`, `break_minutes`, `caffeine_minutes`, `chameleon`, `album_art`, `now_playing_morph`.
+- `[wallpaper]` — `engine` (`"builtin"` | `"external"`), `directory`, `current`, `mode` (`fill`/`fit`/`center`/`tile`), `transition` (`grow`/`fade`/`wipe`/`none`), `transition_ms`, `fill_color`, `slideshow_minutes`, and `command` (external engine only).
 - `[modules]` — Toggle individual modules (`workspaces`, `min_workspaces`, `tray`, `audio_visualizer`, `media`, `network`, `battery`, `telemetry`), `strftime` clock/date formats, and OSD timeout.
 
 Key sections (`lock.toml`):
@@ -309,4 +343,9 @@ Key sections (`lock.toml`):
 
 ## License
 
-[MIT](LICENSE)
+BarCrab is [MIT](LICENSE).
+
+- **Hub UI:** The Hub is built with [Slint](https://slint.dev). Slint is used under its Royalty-free Desktop License, which asks for this attribution.
+
+  [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
+- **Font:** The bundled Inter font (`ui/fonts/`) is © The Inter Project Authors under the [SIL Open Font License 1.1](ui/fonts/Inter-LICENSE.txt).

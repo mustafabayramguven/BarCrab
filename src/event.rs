@@ -154,6 +154,8 @@ pub struct TrayItem {
     pub tooltip: String,
     pub status: String,
     pub item_is_menu: bool,
+    /// DBusMenu object path (`Menu` property), empty when the item exports none.
+    pub menu_path: String,
     pub icon: Option<TrayIconRgba>,
 }
 
@@ -194,7 +196,14 @@ pub enum AppEvent {
     FocusedOutputChanged(String),
     /// Global cursor position normalized relative to the active monitor's top-center notch
     /// (`norm_x` in `-1.0..=1.0`, `norm_y` in `0.0..=1.0`).
-    CursorMoved { norm_x: f32, norm_y: f32 },
+    /// Global cursor position from the compositor (Hyprland): normalized gaze values plus
+    /// monitor-local logical coordinates (used by dodge auto-return).
+    CursorMoved {
+        norm_x: f32,
+        norm_y: f32,
+        local_x: f32,
+        local_y: f32,
+    },
 
     /// Audio sink & microphone state updated via `pactl subscribe`.
     AudioChanged {
@@ -218,6 +227,13 @@ pub enum AppEvent {
 
     /// Native `StatusNotifierWatcher` / SNI system tray list updated.
     TrayUpdated(Vec<TrayItem>),
+    /// A tray item's DBusMenu layout arrived (initial open or after `AboutToShow`).
+    TrayMenuLoaded {
+        service: String,
+        root: crate::dbus::menu::MenuNode,
+    },
+    /// The item has no usable DBusMenu: fall back to `ContextMenu`.
+    TrayMenuFailed { service: String },
 
     /// Internal laptop backlight discovered or updated via sysfs `inotify`.
     InternalBrightnessChanged {
@@ -252,6 +268,22 @@ pub enum AppEvent {
 
     /// Wallpaper applied via swww/awww/hyprpaper/swaybg/custom command.
     WallpaperApplied { path: String, status: String },
+    /// A small wallpaper thumbnail for the Settings page (BGRA).
+    WallpaperThumb {
+        path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
+    /// The file picker returned an image (routed to the built-in or external engine).
+    WallpaperPicked { path: String },
+    /// Built-in engine: a monitor-sized frame finished decoding.
+    WallpaperFrame {
+        output: String,
+        path: String,
+        generation: u64,
+        frame: Result<Box<crate::wallengine::decode::Frame>, String>,
+    },
 
     /// Spotlight `.desktop` application index scanned on a worker thread.
     AppsScanned(Vec<crate::launcher::desktop::DesktopEntry>),

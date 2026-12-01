@@ -66,7 +66,7 @@ impl WallpaperManager {
     }
 
     /// Launch a native file picker (`zenity` or `kdialog`) asynchronously to select any image.
-    pub fn pick_file_dialog(&self, start_dir: String, custom_cmd: String, tx: Sender<AppEvent>) {
+    pub fn pick_file_dialog(&self, start_dir: String, tx: Sender<AppEvent>) {
         let mgr = self.clone();
         let _ = thread::Builder::new()
             .name("barcrab-wall-pick".into())
@@ -76,7 +76,9 @@ impl WallpaperManager {
                     if let Some(parent) = chosen.parent() {
                         mgr.scan_directory(parent.to_string_lossy().to_string(), tx.clone());
                     }
-                    mgr.apply(chosen, custom_cmd, tx);
+                    let _ = tx.send(AppEvent::WallpaperPicked {
+                        path: chosen.to_string_lossy().to_string(),
+                    });
                 }
             });
     }

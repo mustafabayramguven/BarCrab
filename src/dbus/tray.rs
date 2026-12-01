@@ -498,6 +498,15 @@ async fn fetch_tray_item(conn: &Connection, bus_name: &str, object_path: &str) -
         })
         .unwrap_or(false);
     let tooltip = extract_tooltip(&props);
+    let menu_path = props
+        .get("Menu")
+        .and_then(|v| match unwrap_variant(v) {
+            Variant::ObjectPath(p) => Some(p.as_str().to_string()),
+            Variant::Str(s) => Some(s.as_str().to_string()),
+            _ => None,
+        })
+        .filter(|p| p.len() > 1)
+        .unwrap_or_default();
 
     let icon =
         extract_icon_pixmap(&props).or_else(|| load_named_icon_png(&icon_name, &icon_theme_path));
@@ -511,6 +520,7 @@ async fn fetch_tray_item(conn: &Connection, bus_name: &str, object_path: &str) -
         tooltip,
         status,
         item_is_menu,
+        menu_path,
         icon,
     })
 }

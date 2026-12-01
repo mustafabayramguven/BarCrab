@@ -1,8 +1,8 @@
 [package]
 name = "barcrab"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "Ultra-lightweight, animated, toolkit-free Wayland Dynamic Notch status bar & ext-session-lock-v1 lockscreen"
 license = "MIT"
 repository = "https://github.com/mustafabayramguven/BarCrab"
@@ -53,6 +53,19 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # pure-Rust, zero-dependency decoder with DCT-domain downscaling (decodes a 4K wallpaper
 # at 1/8 size → ~250 KB instead of ~25 MB) — rewriting progressive JPEG gains nothing.
 jpeg-decoder = { version = "0.3.2", default-features = false }
+# Already pulled in by tiny-skia; used directly to stream wallpaper rows instead of
+# decoding a full-size RGBA copy (keeps a 6K PNG far below the 100 MB budget).
+png = "0.18.1"
+bytemuck = "1"
+# Hub UI: Slint's CPU-only software renderer (no GPU, no winit/GTK/Qt backend); `.slint`
+# files in ui/ are compiled to Rust at build time. fontconfig is dlopen'ed at runtime
+# for fallback glyphs instead of being linked. Licensed to BarCrab under Slint's
+# Royalty-free license (attribution in README + Settings → Hakkında).
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-path", "software-renderer-systemfonts"] }
+fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "1.19"
 
 [profile.release]
 opt-level = 3

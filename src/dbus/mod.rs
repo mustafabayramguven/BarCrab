@@ -1,6 +1,7 @@
 //! Single-threaded lightweight async D-Bus worker (`async-io` + `async-executor` + `zbus`,
 //! zero `tokio` overhead) hosting Notifications, MPRIS2, UPower, and logind integrations.
 
+pub mod menu;
 pub mod mpris;
 pub mod notifications;
 pub mod power;
@@ -52,6 +53,26 @@ pub enum DbusCommand {
         track_id: String,
         position_us: i64,
         current_us: i64,
+    },
+    /// Open a tray item's DBusMenu (`AboutToShow(0)`, `opened`, `GetLayout`).
+    TrayMenuOpen {
+        service: String,
+        bus_name: String,
+        menu_path: String,
+    },
+    /// Entering a submenu: `AboutToShow(id)` + `opened`, then re-fetch the layout.
+    TrayMenuSubmenu {
+        service: String,
+        bus_name: String,
+        menu_path: String,
+        id: i32,
+    },
+    /// `Event(id, "clicked" | "closed", …)`.
+    TrayMenuEvent {
+        bus_name: String,
+        menu_path: String,
+        id: i32,
+        event: &'static str,
     },
     /// `org.freedesktop.login1.Manager.{Suspend,Reboot,PowerOff}(interactive = true)`.
     Login1Power {
@@ -116,6 +137,38 @@ impl DbusHandle {
         let _ = self
             .tx
             .try_send(DbusCommand::NotificationClosed { id, reason });
+    }
+
+    pub fn tray_menu_open(&self, service: String, bus_name: String, menu_path: String) {
+        let _ = self.tx.try_send(DbusCommand::TrayMenuOpen {
+            service,
+            bus_name,
+            menu_path,
+        });
+    }
+
+    pub fn tray_menu_submenu(&self, service: String, bus_name: String, menu_path: String, id: i32) {
+        let _ = self.tx.try_send(DbusCommand::TrayMenuSubmenu {
+            service,
+            bus_name,
+            menu_path,
+            id,
+        });
+    }
+
+    pub fn tray_menu_event(
+        &self,
+        bus_name: String,
+        menu_path: String,
+        id: i32,
+        event: &'static str,
+    ) {
+        let _ = self.tx.try_send(DbusCommand::TrayMenuEvent {
+            bus_name,
+            menu_path,
+            id,
+            event,
+        });
     }
 
     pub fn tray_action(
@@ -277,6 +330,50 @@ async fn run_dbus_worker(
             } => {
                 if let Some(ref sconn) = session_conn {
                     tray::invoke_tray_action(sconn, &bus_name, &object_path, method, x, y).await;
+                }
+            }
+            DbusCommand::TrayMenuOpen {
+                service,
+                bus_name,
+                menu_path,
+            } => {
+                let ev = match session_conn {
+                    Some(ref sconn) => {
+                        menu::about_to_show(sconn, &bus_name, &menu_path, 0).await;
+                        menu::send_event(sconn, &bus_name, &menu_path, 0, "opened").await;
+                        match menu::fetch_layout(sconn, &bus_name, &menu_path).await {
+                            Some(root) if !root.visible_children().is_empty() => {
+                                AppEvent::TrayMenuLoaded { service, root }
+                            }
+                            _ => AppEvent::TrayMenuFailed { service },
+                        }
+                    }
+                    None => AppEvent::TrayMenuFailed { service },
+                };
+                let _ = event_tx.send(ev);
+            }
+            DbusCommand::TrayMenuSubmenu {
+                service,
+                bus_name,
+                menu_path,
+                id,
+            } => {
+                if let Some(ref sconn) = session_conn {
+                    menu::about_to_show(sconn, &bus_name, &menu_path, id).await;
+                    menu::send_event(sconn, &bus_name, &menu_path, id, "opened").await;
+                    if let Some(root) = menu::fetch_layout(sconn, &bus_name, &menu_path).await {
+                        let _ = event_tx.send(AppEvent::TrayMenuLoaded { service, root });
+                    }
+                }
+            }
+            DbusCommand::TrayMenuEvent {
+                bus_name,
+                menu_path,
+                id,
+                event,
+            } => {
+                if let Some(ref sconn) = session_conn {
+                    menu::send_event(sconn, &bus_name, &menu_path, id, event).await;
                 }
             }
             DbusCommand::SetLogin1Brightness {
